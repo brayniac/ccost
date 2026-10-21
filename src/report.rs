@@ -91,6 +91,7 @@ pub struct AgentRow {
     /// Sanitized and truncated.
     pub description: Option<String>,
     pub calls: u64,
+    pub unpriced_calls: u64,
     pub cost: f64,
     pub share: f64,
 }
@@ -139,6 +140,7 @@ pub struct Inputs<'a> {
 }
 
 const UNKNOWN_MODEL: &str = "unknown";
+const MAIN_SESSION_KEY: &str = "(main session)";
 
 pub fn agent_key(f: &TranscriptFile) -> Option<AgentKey> {
     let id = f.agent.as_ref()?;
@@ -161,16 +163,21 @@ pub fn build(i: Inputs<'_>) -> Report {
         let f = &i.files[r.file];
         let bucket = bucket_of(f);
         let model = r.model.as_deref().unwrap_or(UNKNOWN_MODEL);
+        // Keys are sanitized before grouping, so strings that print the
+        // same share a row.
         let key = match i.group_by {
             GroupBy::Bucket => bucket.name().to_string(),
-            GroupBy::Project => r.cwd.clone().unwrap_or_else(|| f.project_dir.clone()),
-            GroupBy::Session => r.session_id.clone().unwrap_or_else(|| f.session.clone()),
-            GroupBy::Model => model.to_string(),
+            GroupBy::Project => sanitize(r.cwd.as_deref().unwrap_or(&f.project_dir)),
+            GroupBy::Session => sanitize(r.session_id.as_deref().unwrap_or(&f.session)),
+            GroupBy::Model => sanitize(model),
             GroupBy::Agent => match agent_key(f) {
-                None => "(main session)".to_string(),
-                Some(k) => match i.agents.get(&k).and_then(|a| a.description.clone()) {
-                    Some(d) => d,
-                    None => format!("(no description) agent-{}", k.1),
+                None => MAIN_SESSION_KEY.to_string(),
+                Some(k) => match i.agents.get(&k).and_then(|a| a.description.as_deref()) {
+                    Some(d) if sanitize(d) == MAIN_SESSION_KEY => {
+                        format!("{MAIN_SESSION_KEY} [agent]")
+                    }
+                    Some(d) => sanitize(d),
+                    None => sanitize(&format!("(no description) agent-{}", k.1)),
                 },
             },
         };
@@ -180,7 +187,7 @@ pub fn build(i: Inputs<'_>) -> Report {
             .or_default()
             .add(bucket, model, &r.tokens);
         models
-            .entry(model.to_string())
+            .entry(sanitize(model))
             .or_default()
             .add(bucket, model, &r.tokens);
         if let Some(k) = agent_key(f) {
@@ -192,7 +199,8 @@ pub fn build(i: Inputs<'_>) -> Report {
     }
 
     let mut bucket_rows = rows(i.pricing, buckets);
-    let total_cost: f64 = bucket_rows.iter().map(|r| r.cost).sum();
+    // fold, not sum: an empty f64 sum is -0.0.
+    let total_cost = bucket_rows.iter().fold(0.0, |a, r| a + r.cost);
     let total_calls: u64 = bucket_rows.iter().map(|r| r.calls).sum();
     // Always list all three buckets, in a fixed order.
     for b in Bucket::ALL {
@@ -214,7 +222,6 @@ pub fn build(i: Inputs<'_>) -> Report {
         .chain(model_rows.iter_mut())
     {
         r.share = share(r.cost, total_cost);
-        r.key = sanitize(&r.key);
     }
 
     let mut rows_omitted = 0;
@@ -251,6 +258,7 @@ pub fn build(i: Inputs<'_>) -> Report {
                     agent_type: class.and_then(|c| c.agent_type.as_deref().map(sanitize)),
                     description: class.and_then(|c| c.description.as_deref().map(sanitize)),
                     calls: row.calls,
+                    unpriced_calls: row.unpriced_calls,
                     cost: row.cost,
                     share: row.share,
                 }
@@ -444,6 +452,18 @@ fn group_digits(s: &str) -> String {
     out
 }
 
+/// A cost cell: `unpriced` when no call was priced, a trailing `*` when
+/// some were not.
+fn cost_cell(unit: &str, cost: f64, calls: u64, unpriced: u64) -> String {
+    if calls > 0 && unpriced == calls {
+        "unpriced".to_string()
+    } else if unpriced > 0 {
+        format!("{}*", fmt_cost(unit, cost))
+    } else {
+        fmt_cost(unit, cost)
+    }
+}
+
 fn fmt_pct(part: f64, whole: f64) -> String {
     format!("{:.1}%", 100.0 * share(part, whole))
 }
@@ -511,14 +531,8 @@ pub fn render(r: &Report) -> String {
     let mut partly_unpriced = false;
     for row in &r.rows {
         let c = &row.cost_by_class;
-        let cost = if row.calls > 0 && row.unpriced_calls == row.calls {
-            "unpriced".to_string()
-        } else if row.unpriced_calls > 0 {
-            partly_unpriced = true;
-            format!("{}*", fmt_cost(r.unit, row.cost))
-        } else {
-            fmt_cost(r.unit, row.cost)
-        };
+        let cost = cost_cell(r.unit, row.cost, row.calls, row.unpriced_calls);
+        partly_unpriced |= cost.ends_with('*');
         let mut cells = vec![
             row.key.clone(),
             format!("{:.1}%", 100.0 * row.share),
@@ -623,7 +637,7 @@ pub fn render(r: &Report) -> String {
         f,
         "missing   {}",
         if missing.is_empty() {
-            "no in-window record lacked a field the classifier uses".to_string()
+            "no in-window record lacked a field that ccost reads".to_string()
         } else {
             missing.join(", ")
         }
@@ -632,7 +646,7 @@ pub fn render(r: &Report) -> String {
         f,
         "agents    {} classified; meta missing {}, unparseable {}, without description {}, \
          without spawnDepth {}; depth-2 {} (parent via parentAgentId {}, via toolUseId {}, \
-         unresolved {})",
+         spawned by main session {}, unresolved {})",
         c.agents,
         c.meta_missing,
         c.meta_unparseable,
@@ -641,6 +655,7 @@ pub fn render(r: &Report) -> String {
         c.depth2,
         c.parent_via_meta,
         c.parent_via_tool_use,
+        c.parent_main_session,
         c.parent_unresolved
     );
     out.push('\n');
@@ -657,10 +672,11 @@ fn render_agents(out: &mut String, agents: &[AgentRow], unit: &str) {
     for a in agents {
         by_bucket.entry(a.bucket).or_default().push(a);
     }
+    let mut partly_unpriced = false;
     for (bucket, list) in by_bucket {
         let title = match bucket {
-            Bucket::Review => "review agents (matched)",
-            _ => "other-sub agents (not matched)",
+            Bucket::Review => "review agents",
+            _ => "other-sub agents",
         };
         let _ = writeln!(out, "\n{title}: {}", list.len());
         let mut t = Table {
@@ -689,7 +705,11 @@ fn render_agents(out: &mut String, agents: &[AgentRow], unit: &str) {
             };
             t.rows.push(vec![
                 format!("{:.2}%", 100.0 * a.share),
-                fmt_cost(unit, a.cost),
+                {
+                    let c = cost_cell(unit, a.cost, a.calls, a.unpriced_calls);
+                    partly_unpriced |= c.ends_with('*');
+                    c
+                },
                 a.calls.to_string(),
                 reason,
                 a.depth.map_or("-".into(), |d| d.to_string()),
@@ -701,6 +721,9 @@ fn render_agents(out: &mut String, agents: &[AgentRow], unit: &str) {
         }
         t.render(out);
     }
+    if partly_unpriced {
+        let _ = writeln!(out, "* excludes calls to unpriced models");
+    }
 }
 
 #[cfg(test)]
@@ -708,7 +731,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn digits() {
+    fn group_digits_inserts_thousands_separators() {
         assert_eq!(group_digits("1234567.89"), "1,234,567.89");
         assert_eq!(group_digits("123"), "123");
         assert_eq!(group_digits("1000"), "1,000");

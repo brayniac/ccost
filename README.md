@@ -27,8 +27,8 @@ ccost [--profile DIR] [--since WHEN] [--until WHEN]
 | Flag | Default | Meaning |
 |---|---|---|
 | `--profile DIR` | `~/.claude` | Claude Code config dir, e.g. `~/.claude-work`. |
-| `--since WHEN` | `7d` | Window start: `7d`, `12h`, `2026-10-14` (00:00 UTC), an RFC 3339 timestamp, or `all`. |
-| `--until WHEN` | none | Window end, exclusive. A bare date means 00:00 UTC on that date, so `--until 2026-10-21` excludes the 21st. |
+| `--since WHEN` | `7d` | Window start: `7d`, `12h`, `2026-10-14` (00:00 UTC), an RFC 3339 timestamp, or `all`. Counts must be non-negative. |
+| `--until WHEN` | none | Window end, exclusive, and later than `--since`. A bare date means 00:00 UTC on that date, so `--until 2026-10-21` excludes the 21st. |
 | `--by` | `bucket` | Row grouping. `project` uses the record's `cwd`; `agent` groups by agent description, with main-session records under `(main session)`. |
 | `--top N` | 20 | Rows shown for groupings other than `bucket`; `0` shows all. |
 | `--prices FILE` | none | Per-model $/MTok table; see [Pricing](#pricing). |
@@ -45,7 +45,8 @@ unparseable lines, fields missing from in-window records, agent
 classification counts, warnings, and the classifier caveat. `--json` emits
 the same data, plus raw token counts per class.
 
-The config file accepts two keys; command-line flags override them:
+The config file accepts two keys; command-line flags override them. A
+relative `prices` path resolves against the config file's directory.
 
 ```toml
 review_pattern = "(?i)review|audit"
@@ -65,7 +66,9 @@ Under it:
 - `.../subagents/agent-<id>.meta.json` holds that agent's metadata:
   `agentType`, `description` (the Agent call's short description),
   `spawnDepth` (1 = spawned by the main session, 2 = spawned by a subagent),
-  `toolUseId`, and on depth-2 agents `parentAgentId`.
+  `toolUseId`, and on depth-2 agents `parentAgentId`. Fork agents
+  (`agentType: fork`) copy the spawning response from the main session into
+  their own transcript.
 
 Billable records are lines with `"type": "assistant"` that carry
 `message.usage`, except those whose `message.model` is `<synthetic>`. The
@@ -91,23 +94,30 @@ each field. The effect of a missing field:
 
 One API response is written as several lines, one per content block, with
 the same `message.id`. `ccost` merges lines by `message.id` (falling back to
-`requestId`) across all files, so a response copied into a resumed session's
-file also counts once. When the same response appears in two files, the
-file that sorts first by path keeps it.
+`requestId`) across all files, so a response copied into another file counts
+once. Resumed sessions and fork agents both copy responses. A response
+belongs to the file holding its earliest line. A fork agent's copy of the
+main session's response is written later, so the response stays with the
+main session. A resumed session's copy keeps the original timestamp; on a
+tie, the file that sorts first by path keeps it.
 
-The lines of one response do not always carry the same usage. In about a
-third of multi-line responses, earlier lines carry a partial
-`output_tokens` (for example 2, 2, then 271). Counts never decrease within a
+The lines of one response do not always carry the same usage. On the two
+profiles tested, earlier lines carry a partial `output_tokens` (for example
+2, 2, then 271) in 38% and 50% of multi-line responses. No other usage
+field differs between lines. Counts never decrease within a
 response, so `ccost` keeps the maximum of each field. Taking the first line
 instead undercounts output, by enough to move bucket shares by 3 to 4 points
 on the profiles this was tested on.
 
 A response is in the window if its earliest line's timestamp is in
 `[since, until)`. File mtime is used only to skip files last written more
-than an hour before `since`. Those files cannot hold in-window records.
+than an hour before `since`. A record is stamped before its line is written,
+so those files cannot hold in-window records; the hour is a margin against
+clock changes.
 
 Lines that fail to parse, such as the last line of a session still being
-written, are counted and skipped.
+written, are counted and skipped. This includes lines cut inside a
+multi-byte character.
 
 ## Classification
 
@@ -124,9 +134,12 @@ A depth-2 subagent goes in its parent's bucket, whichever bucket its own
 description would give it. A review agent spawned by a non-review agent
 therefore counts as `other-sub`. The parent is found from `parentAgentId` in
 the meta. Without that field, `ccost` searches the sibling agent transcripts
-for a `tool_use` block whose id is the agent's `toolUseId`. If neither finds
-a parent, the agent is classified on its own description, and the report
-counts it as unresolved.
+and the main session transcript for a `tool_use` block whose id is the
+agent's `toolUseId`. A match in the main session means the main session
+spawned the agent, so it is classified as depth 1. If neither finds a
+parent, the agent is classified on its own description and prompt, and the
+report counts it as unresolved. An agent with `parentAgentId` but no
+`spawnDepth` is treated as depth 2.
 
 `--list-agents` prints every agent in the window, grouped by bucket, with the
 reason (`description`, `prompt`, `parent <id>`, or `-` for no match), depth,
@@ -137,9 +150,10 @@ turns that read and answer review findings count as `main`, not `review`.
 Turn-level classification is not implemented.
 
 Descriptions are untrusted text. Before printing, `ccost` replaces control
-and bidirectional-override characters with spaces and truncates to 80
-characters. Project paths, session ids and model names are treated the same
-way.
+characters and bidirectional marks, embeddings, overrides and isolates with
+spaces, and truncates to 80 characters. Project paths, session ids, agent
+types and model names are treated the same way. Rows are grouped after this
+step, so two strings that print the same share a row.
 
 ## Pricing
 
@@ -157,9 +171,9 @@ input price:
 | cache write, 1h | 2 |
 
 Cost is reported in input-token-equivalents, and shares need no price table.
-The shares are exact when one model dominates. When more than one model
-appears, `ccost` warns that the shares assume equal per-token prices across
-models.
+The shares equal dollar shares when every model in the window has these
+price ratios and the same input price. When more than one model appears, `ccost` warns
+that the shares assume equal per-token prices across models.
 
 **Dollars (`--prices FILE`).** A TOML table of $/MTok for each model, keyed by
 the exact `message.model` string:

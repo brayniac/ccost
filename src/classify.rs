@@ -2,14 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde::Serialize;
 
 use crate::Error;
-use crate::transcript::{AgentMeta, ContentLine};
+use crate::transcript::{AgentMeta, ByteLines, ContentLine};
 
 pub const DEFAULT_REVIEW_PATTERN: &str =
     r"(?i)review|adversar|verif|re-review|fact-check|audit|try to break";
@@ -65,7 +65,7 @@ pub enum ParentLink {
     /// The `toolUseId` was found in the main session, so the agent was in
     /// fact spawned by the main session.
     MainSession,
-    /// No parent found; classified on its own description.
+    /// No parent found; classified on its own description and prompt.
     Unresolved,
 }
 
@@ -91,9 +91,12 @@ pub struct ClassifyStats {
     pub description_missing: u64,
     pub spawn_depth_missing: u64,
     pub prompt_missing: u64,
+    /// Agents with `spawnDepth` >= 2 or a `parentAgentId`.
     pub depth2: u64,
     pub parent_via_meta: u64,
     pub parent_via_tool_use: u64,
+    /// `toolUseId` found in the main session: treated as depth 1.
+    pub parent_main_session: u64,
     pub parent_unresolved: u64,
 }
 
@@ -183,15 +186,16 @@ impl<'a> AgentClassifier<'a> {
         };
 
         let mut parent_bucket = None;
-        if meta.spawn_depth.is_some_and(|d| d >= 2) {
+        if meta.spawn_depth.is_some_and(|d| d >= 2) || meta.parent_agent_id.is_some() {
             self.stats.depth2 += 1;
             let (parent, link) = self.find_parent(dir, id, &meta);
             class.parent_link = link;
             match link {
                 ParentLink::MetaParentId => self.stats.parent_via_meta += 1,
                 ParentLink::ToolUseId => self.stats.parent_via_tool_use += 1,
+                ParentLink::MainSession => self.stats.parent_main_session += 1,
                 ParentLink::Unresolved => self.stats.parent_unresolved += 1,
-                _ => {}
+                ParentLink::None => {}
             }
             if let Some(p) = parent {
                 if !visiting.contains(&p) {
@@ -308,12 +312,12 @@ fn build_tool_use_index(dir: &Path) -> HashMap<String, String> {
     sources.sort();
     for (owner, path) in sources {
         let Ok(f) = File::open(&path) else { continue };
-        for line in BufReader::new(f).lines() {
+        for line in ByteLines::new(BufReader::new(f)) {
             let Ok(line) = line else { break };
-            if !line.contains("\"tool_use\"") {
+            if !line.windows(10).any(|w| w == b"\"tool_use\"") {
                 continue;
             }
-            let Ok(cl) = serde_json::from_str::<ContentLine>(&line) else {
+            let Ok(cl) = serde_json::from_slice::<ContentLine>(&line) else {
                 continue;
             };
             if cl.kind.as_deref() != Some("assistant") {
@@ -330,9 +334,9 @@ fn build_tool_use_index(dir: &Path) -> HashMap<String, String> {
 /// The text of the first `user` message in a transcript.
 pub fn first_prompt(path: &Path) -> Option<String> {
     let f = File::open(path).ok()?;
-    for line in BufReader::new(f).lines().take(PROMPT_SEARCH_LINES) {
+    for line in ByteLines::new(BufReader::new(f)).take(PROMPT_SEARCH_LINES) {
         let Ok(line) = line else { return None };
-        let Ok(cl) = serde_json::from_str::<ContentLine>(&line) else {
+        let Ok(cl) = serde_json::from_slice::<ContentLine>(&line) else {
             continue;
         };
         if cl.kind.as_deref() == Some("user") {
@@ -347,7 +351,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_rule() {
+    fn prompt_rule_matches_review_openings_and_try_to_break() {
         assert!(prompt_is_review("  Review the diff"));
         assert!(prompt_is_review("Adversarial pass over ..."));
         assert!(prompt_is_review("Read this and try to break it"));
@@ -356,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn default_pattern() {
+    fn default_pattern_matches_review_descriptions() {
         let c = Classifier::new(DEFAULT_REVIEW_PATTERN).unwrap();
         for d in [
             "Adversarial review of parser",

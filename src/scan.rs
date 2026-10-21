@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::Error;
-use crate::transcript::{Line, Origin, Tokens};
+use crate::transcript::{ByteLines, Line, Origin, Tokens};
 
 /// One transcript file, located by its place in the profile layout.
 #[derive(Debug, Clone)]
@@ -164,7 +164,8 @@ pub struct MissingCounts {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ScanStats {
     pub files_found: u64,
-    /// Skipped because their mtime is before the window start.
+    /// Skipped because their mtime is more than [`MTIME_SLACK`] before the
+    /// window start.
     pub files_skipped_by_mtime: u64,
     pub files_scanned: u64,
     pub files_unreadable: u64,
@@ -184,9 +185,10 @@ pub struct ScanStats {
     pub missing: MissingCounts,
 }
 
-/// Slack on the mtime skip: a record's timestamp is taken before its line is
-/// written, so a file's mtime can trail its last record by a little.
-const MTIME_SLACK: SignedDuration = SignedDuration::from_hours(1);
+/// Margin on the mtime skip against clock changes. A record is stamped
+/// before its line is written, so a file's mtime is normally at or after
+/// every record in it.
+pub const MTIME_SLACK: SignedDuration = SignedDuration::from_hours(1);
 
 #[derive(Default)]
 struct FileScan {
@@ -200,19 +202,14 @@ struct FileScan {
 /// skipped.
 fn scan_file(file: &TranscriptFile, index: usize) -> io::Result<FileScan> {
     let origin = file.origin();
-    let mut reader = BufReader::new(File::open(&file.path)?);
-    let mut buf = String::new();
     let mut out = FileScan::default();
-    loop {
-        buf.clear();
-        if reader.read_line(&mut buf)? == 0 {
-            break;
-        }
-        if buf.trim().is_empty() {
+    for buf in ByteLines::new(BufReader::new(File::open(&file.path)?)) {
+        let buf = buf?;
+        if buf.trim_ascii().is_empty() {
             continue;
         }
         out.lines += 1;
-        let line: Line = match serde_json::from_str(&buf) {
+        let line: Line = match serde_json::from_slice(&buf) {
             Ok(l) => l,
             Err(_) => {
                 out.unparseable += 1;
@@ -288,10 +285,11 @@ fn mtime_before(path: &Path, cutoff: Timestamp) -> bool {
 /// Scan `files` in parallel, deduplicate responses across all of them, and
 /// keep those whose earliest line falls in `window`.
 ///
-/// Deduplication is global so that a response copied into a resumed
-/// session's file counts once. Files are processed in the order given
-/// (sorted by path from [`discover`]), so the file a duplicate is attributed
-/// to does not depend on thread scheduling.
+/// Deduplication is global so that a response copied into another file (a
+/// resumed session, a fork agent) counts once. The response is attributed
+/// to the file holding its earliest line; on a tie, to the file that comes
+/// first in `files` (sorted by path from [`discover`]), so attribution does
+/// not depend on thread scheduling.
 pub fn scan(files: &[TranscriptFile], window: Window) -> (Vec<Record>, ScanStats) {
     let cutoff = window.since.and_then(|s| s.checked_sub(MTIME_SLACK).ok());
     let results: Vec<Option<io::Result<FileScan>>> = files
@@ -339,10 +337,18 @@ pub fn scan(files: &[TranscriptFile], window: Window) -> (Vec<Record>, ScanStats
                     stats.duplicates_removed += 1;
                     let kept = &mut merged[i];
                     kept.tokens.max_assign(&rec.tokens);
-                    kept.ts = match (kept.ts, rec.ts) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
+                    // The file holding the earliest line owns the response.
+                    // A fork agent's transcript repeats the spawning
+                    // response from the main session with a later
+                    // timestamp; a resumed session's copy keeps the
+                    // original timestamp and so stays with the file that
+                    // sorts first.
+                    if rec.ts.is_some_and(|t| kept.ts.is_none_or(|k| t < k)) {
+                        kept.ts = rec.ts;
+                        kept.file = rec.file;
+                        kept.session_id = rec.session_id;
+                        kept.cwd = rec.cwd;
+                    }
                     kept.missing |= rec.missing & !missing::TIMESTAMP;
                     if kept.ts.is_some() {
                         kept.missing &= !missing::TIMESTAMP;

@@ -1,14 +1,42 @@
 //! The on-disk format of Claude Code transcripts and agent metadata.
 //!
-//! Every field is optional because fields come and go between Claude Code
-//! versions. Content fields are deserialized only by the structs that need
-//! them (`ContentLine`), and nothing here is ever printed except an agent's
-//! `description`, which callers must pass through [`sanitize`].
+//! Every field is optional because Claude Code versions add and remove
+//! fields. Message content is deserialized only by `ContentLine`. Of the
+//! fields read, only `description`, `agentType`, `cwd`, `sessionId` and
+//! `model` are printed, and callers must pass each through [`sanitize`].
+
+use std::io::{self, BufRead};
 
 use serde::Deserialize;
 
+/// Lines of a JSONL file as bytes. A line that is not valid UTF-8, such as
+/// one cut mid-character by a concurrent write, is returned like any other
+/// and fails to parse as JSON; it does not end the iteration.
+pub struct ByteLines<R> {
+    reader: R,
+}
+
+impl<R: BufRead> ByteLines<R> {
+    pub fn new(reader: R) -> Self {
+        Self { reader }
+    }
+}
+
+impl<R: BufRead> Iterator for ByteLines<R> {
+    type Item = io::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut buf = Vec::new();
+        match self.reader.read_until(b'\n', &mut buf) {
+            Ok(0) => None,
+            Ok(_) => Some(Ok(buf)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
 /// One line of a transcript, with only the fields needed for accounting.
-/// Message content is skipped by serde and never held in memory.
+/// Message content is not deserialized into this struct.
 #[derive(Debug, Deserialize)]
 pub struct Line {
     #[serde(rename = "type")]
@@ -112,8 +140,9 @@ impl Tokens {
     }
 }
 
-/// Where a transcript file sits in the profile; used only to place cache
-/// writes that the record does not split into 5m and 1h.
+/// Where a transcript file sits in the profile. Used to place cache writes
+/// that the record does not split into 5m and 1h, and to check
+/// `isSidechain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Main,
@@ -156,7 +185,7 @@ pub struct AgentMeta {
     pub spawn_depth: Option<u32>,
     #[serde(rename = "toolUseId")]
     pub tool_use_id: Option<String>,
-    /// Present on depth-2 agents since at least 2.1.283; not in older metas.
+    /// Present on every depth-2 meta seen (Claude Code 2.1.281 to 2.1.306).
     #[serde(rename = "parentAgentId")]
     pub parent_agent_id: Option<String>,
 }
@@ -218,8 +247,9 @@ impl ContentLine {
 /// Maximum printed length of an untrusted string.
 pub const MAX_PRINT_CHARS: usize = 80;
 
-/// Make an untrusted string safe to print to a terminal: control and
-/// bidirectional-override characters become spaces, runs of whitespace
+/// Make an untrusted string safe to print to a terminal: control
+/// characters and bidirectional marks, embeddings, overrides and isolates
+/// become spaces, runs of whitespace
 /// collapse, and the result is truncated to [`MAX_PRINT_CHARS`].
 pub fn sanitize(s: &str) -> String {
     let cleaned: String = s
@@ -242,12 +272,24 @@ pub fn sanitize(s: &str) -> String {
 }
 
 fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_lines_survive_invalid_utf8() {
+        let data: &[u8] = b"{\"a\":1}\n{\"b\":\"caf\xc3\n{\"c\":2}";
+        let lines: Vec<Vec<u8>> = ByteLines::new(data).map(Result::unwrap).collect();
+        assert_eq!(lines.len(), 3);
+        assert!(serde_json::from_slice::<serde_json::Value>(&lines[1]).is_err());
+        assert!(serde_json::from_slice::<serde_json::Value>(&lines[2]).is_ok());
+    }
 
     #[test]
     fn unsplit_cache_write_follows_origin() {

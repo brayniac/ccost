@@ -67,7 +67,20 @@ struct Cli {
 #[serde(deny_unknown_fields)]
 struct Config {
     review_pattern: Option<String>,
+    /// Relative paths resolve against the config file's directory.
     prices: Option<String>,
+    #[serde(skip)]
+    dir: Option<PathBuf>,
+}
+
+impl Config {
+    fn resolve(&self, p: &str) -> PathBuf {
+        let p = expand(p);
+        match &self.dir {
+            Some(d) if p.is_relative() => d.join(p),
+            _ => p,
+        }
+    }
 }
 
 fn home() -> Option<PathBuf> {
@@ -102,7 +115,10 @@ fn load_config(explicit: Option<&str>) -> Result<Config> {
         }
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    let mut config: Config =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    config.dir = path.parent().map(Path::to_path_buf);
+    Ok(config)
 }
 
 /// Parse a window bound relative to `now`. `None` means unbounded.
@@ -111,8 +127,8 @@ fn parse_when(s: &str, now: Timestamp) -> Result<Option<Timestamp>> {
         return Ok(None);
     }
     for (suffix, unit) in [("d", 86_400), ("h", 3_600)] {
-        if let Some(n) = s.strip_suffix(suffix).and_then(|n| n.parse::<i64>().ok()) {
-            let ago = SignedDuration::from_secs(n * unit);
+        if let Some(n) = s.strip_suffix(suffix).and_then(|n| n.parse::<u32>().ok()) {
+            let ago = SignedDuration::from_secs(i64::from(n) * unit);
             return Ok(Some(now.checked_sub(ago)?));
         }
     }
@@ -122,7 +138,8 @@ fn parse_when(s: &str, now: Timestamp) -> Result<Option<Timestamp>> {
     match s.parse::<Timestamp>() {
         Ok(t) => Ok(Some(t)),
         Err(_) => bail!(
-            "cannot parse {s:?}: expected e.g. 7d, 12h, 2026-10-14, 2026-10-14T00:00:00Z, or all"
+            "cannot parse {s:?}: expected a non-negative count of days or hours (7d, 12h), \
+             a date (2026-10-14), an RFC 3339 timestamp, or all"
         ),
     }
 }
@@ -140,8 +157,19 @@ fn main() -> Result<()> {
         },
     };
 
-    let pricing = match cli.prices.as_deref().or(config.prices.as_deref()) {
-        Some(p) => Pricing::load(&expand(p))?,
+    if let (Some(s), Some(u)) = (window.since, window.until)
+        && u <= s
+    {
+        bail!("--until ({u}) must be after --since ({s})");
+    }
+
+    let prices = match (cli.prices.as_deref(), &config.prices) {
+        (Some(p), _) => Some(expand(p)),
+        (None, Some(p)) => Some(config.resolve(p)),
+        (None, None) => None,
+    };
+    let pricing = match prices {
+        Some(p) => Pricing::load(&p)?,
         None => Pricing::Relative,
     };
     let pattern = cli
@@ -190,7 +218,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn when_forms() {
+    fn parse_when_accepts_documented_forms_and_rejects_others() {
         let now: Timestamp = "2026-10-21T12:00:00Z".parse().unwrap();
         let p = |s| parse_when(s, now).unwrap().map(|t| t.to_string());
         assert_eq!(p("7d").as_deref(), Some("2026-10-14T12:00:00Z"));
@@ -202,5 +230,7 @@ mod tests {
         );
         assert_eq!(p("all"), None);
         assert!(parse_when("last week", now).is_err());
+        assert!(parse_when("-3d", now).is_err());
+        assert!(parse_when("200000000000000d", now).is_err());
     }
 }

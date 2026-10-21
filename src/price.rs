@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_weights() {
+    fn relative_mode_applies_class_weights() {
         let c = Pricing::Relative.cost("anything", &tokens()).unwrap();
         assert_eq!(c.total(), 1e6 * (1.0 + 5.0 + 0.1 + 1.25 + 2.0));
         assert_eq!(c.cache_write_5m, 1.25e6);
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn dollars_per_mtok() {
+    fn dollar_mode_divides_rates_by_a_million() {
         let p = Pricing::parse(TABLE).unwrap();
         let c = p.cost("claude-opus-5-5", &tokens()).unwrap();
         assert_eq!(c.total(), 5.0 + 25.0 + 0.5 + 6.25 + 10.0);

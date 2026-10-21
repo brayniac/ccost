@@ -104,8 +104,8 @@ fn dedup_keeps_final_output_count() {
 
 #[test]
 fn window_uses_record_timestamps() {
-    // The copied files have a current mtime; only record timestamps can
-    // exclude anything.
+    // The fixture files' mtimes are later than every window here, so only
+    // record timestamps can exclude anything.
     let files = scan::discover(&fixture()).unwrap();
     let w = Window {
         since: ts("2026-09-28T17:05:00Z"),
@@ -224,8 +224,8 @@ fn classify(profile: &Path, id: &str) -> ccost::classify::AgentClass {
 
 #[test]
 fn depth2_parent_found_by_tool_use_id() {
-    // Older metas lack parentAgentId; the child's toolUseId appears as a
-    // tool_use block in the parent's transcript.
+    // A meta without parentAgentId falls back to toolUseId, which appears as
+    // a tool_use block in the parent's transcript.
     let dir = copy_fixture();
     edit_meta(dir.path(), CHILD, |m| {
         m.remove("parentAgentId");
@@ -328,4 +328,155 @@ fn shares_sum_to_one() {
     let s: f64 = r.buckets.iter().map(|b| b.share).sum();
     assert!((s - 1.0).abs() < 1e-12);
     assert!(r.warnings.iter().any(|w| w.contains("2 models appear")));
+}
+
+fn main_file(profile: &Path) -> PathBuf {
+    profile
+        .join("projects/-work-proj")
+        .join(format!("{SESSION}.jsonl"))
+}
+
+fn agent_file(profile: &Path, id: &str) -> PathBuf {
+    subagents(profile).join(format!("agent-{id}.jsonl"))
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[test]
+fn truncated_line_with_invalid_utf8_keeps_rest_of_file() {
+    // A write cut inside a multi-byte character leaves invalid UTF-8.
+    let dir = copy_fixture();
+    append(
+        &main_file(dir.path()),
+        b"\n{\"type\":\"user\",\"message\":{\"content\":\"caf\xc3",
+    );
+    let r = analyze(dir.path(), Window::default(), &Pricing::Relative);
+    assert_eq!(r.scan.files_unreadable, 0);
+    assert_eq!(r.scan.unparseable_lines, 2);
+    assert_eq!(bucket(&r, Bucket::Main).calls, 2);
+}
+
+#[test]
+fn copied_response_stays_with_earliest_file() {
+    // A fork agent's transcript repeats the main session's spawning response
+    // later, with a partial usage. Agent files sort before the session file.
+    let dir = copy_fixture();
+    let text = std::fs::read_to_string(main_file(dir.path())).unwrap();
+    let line = text.lines().find(|l| l.contains("ELBt5o")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+    v["timestamp"] = "2026-09-29T00:00:00.000Z".into();
+    v["isSidechain"] = true.into();
+    v["message"]["usage"]["output_tokens"] = 8.into();
+    append(&agent_file(dir.path(), OTHER), format!("{v}\n").as_bytes());
+
+    let before = analyze(&fixture(), Window::default(), &Pricing::Relative);
+    let after = analyze(dir.path(), Window::default(), &Pricing::Relative);
+    for b in Bucket::ALL {
+        assert_eq!(bucket(&after, b).calls, bucket(&before, b).calls, "{b:?}");
+        assert_eq!(bucket(&after, b).tokens, bucket(&before, b).tokens, "{b:?}");
+    }
+}
+
+#[test]
+fn printed_strings_are_sanitized() {
+    let dir = copy_fixture();
+    let evil = "\u{1b}[31mred\nline\u{202e}x";
+    edit_meta(dir.path(), OTHER, |m| {
+        m.insert("description".into(), evil.into());
+    });
+    let opts = |by| ccost::Options {
+        profile: dir.path(),
+        window: Window::default(),
+        group_by: by,
+        top: None,
+        pricing: &Pricing::Relative,
+        review_pattern: DEFAULT_REVIEW_PATTERN,
+        list_agents: true,
+    };
+    let r = ccost::analyze(&opts(GroupBy::Agent)).unwrap();
+    let clean = "[31mred line x";
+    assert!(r.rows.iter().any(|row| row.key == clean));
+    let agents = r.agents.as_ref().unwrap();
+    let a = agents.iter().find(|a| a.id == OTHER).unwrap();
+    assert_eq!(a.description.as_deref(), Some(clean));
+    let text = ccost::report::render(&r);
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+}
+
+#[test]
+fn mtime_slightly_before_window_is_still_scanned() {
+    // Within MTIME_SLACK of `since`, a file may still hold in-window records.
+    let dir = copy_fixture();
+    let since: jiff::Timestamp = "2026-09-28T17:05:00Z".parse().unwrap();
+    let mtime = since
+        .checked_sub(jiff::SignedDuration::from_mins(30))
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(main_file(dir.path()))
+        .unwrap()
+        .set_modified(mtime.into())
+        .unwrap();
+    let files = scan::discover(dir.path()).unwrap();
+    let (records, stats) = scan::scan(
+        &files,
+        Window {
+            since: Some(since),
+            until: None,
+        },
+    );
+    assert_eq!(stats.files_skipped_by_mtime, 0);
+    assert!(
+        records
+            .iter()
+            .any(|r| r.key.as_deref().is_some_and(|k| k.ends_with("C5C1rrs9")))
+    );
+}
+
+#[test]
+fn parent_cycle_terminates() {
+    let dir = copy_fixture();
+    edit_meta(dir.path(), PARENT, |m| {
+        m.insert("spawnDepth".into(), 2.into());
+        m.insert("parentAgentId".into(), CHILD.into());
+    });
+    let c = classify(dir.path(), CHILD);
+    // The cycle is cut at the first repeat; each agent is still classified.
+    assert_eq!(c.parent.as_deref(), Some(PARENT));
+    assert_eq!(classify(dir.path(), PARENT).parent.as_deref(), Some(CHILD));
+}
+
+#[test]
+fn tool_use_in_main_session_means_depth_one() {
+    let dir = copy_fixture();
+    edit_meta(dir.path(), CHILD, |m| {
+        m.remove("parentAgentId");
+        m.insert("toolUseId".into(), "toolu_0189vozmtxcYZE5S3Vq93rxx".into());
+    });
+    let c = classify(dir.path(), CHILD);
+    assert_eq!(c.parent_link, ParentLink::MainSession);
+    assert_eq!(c.parent, None);
+    assert_eq!(c.bucket, Bucket::OtherSub);
+}
+
+#[test]
+fn empty_window_total_is_positive_zero() {
+    let w = Window {
+        since: ts("2030-01-01T00:00:00Z"),
+        until: None,
+    };
+    let r = analyze(&fixture(), w, &Pricing::Relative);
+    assert_eq!(r.total_calls, 0);
+    assert!(r.total_cost.is_sign_positive());
+    let text = ccost::report::render(&r);
+    let total = text.lines().find(|l| l.starts_with("total")).unwrap();
+    assert!(total.starts_with("total     0 "), "{total}");
 }
