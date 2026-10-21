@@ -1,0 +1,20 @@
+[package]
+name = "ccost"
+version = "0.1.0"
+edition = "2024"
+description = "Estimate Claude Code spend from local transcripts, split by main session, review subagents and other subagents"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
+jiff = "0.2.38"
+rayon = "1.12.0"
+regex = "1.13.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+toml = "1.1.8"
+
+[dev-dependencies]
+tempfile = "3.27.0"

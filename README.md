@@ -1,0 +1,197 @@
+# ccost
+
+Estimate Claude Code spend from local session transcripts and split it by
+who incurred it: the main session, review subagents, and other subagents.
+
+```
+$ ccost --profile ~/.claude --since 2026-10-14
+BUCKET     SHARE  INPUT-EQ   CALLS  CACHE-READ  CACHE-WRITE  OUTPUT  INPUT
+main       50.6%    422.5M  10,489       69.5%        19.5%   11.0%   0.0%
+review     26.7%    222.8M  10,999       57.5%        24.2%   18.2%   0.0%
+other-sub  22.7%    189.8M   4,424       62.8%        27.6%    9.6%   0.0%
+...
+```
+
+`ccost` reads files only. It makes no network requests and does not print
+message content.
+
+## Usage
+
+```
+ccost [--profile DIR] [--since WHEN] [--until WHEN]
+      [--by bucket|project|session|agent|model] [--top N]
+      [--prices FILE] [--review-pattern REGEX] [--config FILE]
+      [--json] [--list-agents]
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--profile DIR` | `~/.claude` | Claude Code config dir, e.g. `~/.claude-work`. |
+| `--since WHEN` | `7d` | Window start: `7d`, `12h`, `2026-10-14` (00:00 UTC), an RFC 3339 timestamp, or `all`. |
+| `--until WHEN` | none | Window end, exclusive. A bare date means 00:00 UTC on that date, so `--until 2026-10-21` excludes the 21st. |
+| `--by` | `bucket` | Row grouping. `project` uses the record's `cwd`; `agent` groups by agent description, with main-session records under `(main session)`. |
+| `--top N` | 20 | Rows shown for groupings other than `bucket`; `0` shows all. |
+| `--prices FILE` | none | Per-model $/MTok table; see [Pricing](#pricing). |
+| `--review-pattern REGEX` | see below | Pattern for review-agent descriptions. |
+| `--config FILE` | `$XDG_CONFIG_HOME/ccost/config.toml`, else `~/.config/ccost/config.toml` | Config file; a missing default file is ignored. |
+| `--json` | | Emit the report as JSON. |
+| `--list-agents` | | List every agent with records in the window, its bucket, and the rule that put it there. |
+
+Each table row shows its share of total cost, the cost, the number of
+deduplicated API calls, and the share of the row's cost in each token class.
+Groupings other than `bucket` also show the row's split across buckets.
+Below the table are the window, file and line counts, duplicates removed,
+unparseable lines, fields missing from in-window records, agent
+classification counts, warnings, and the classifier caveat. `--json` emits
+the same data, plus raw token counts per class.
+
+The config file accepts two keys; command-line flags override them:
+
+```toml
+review_pattern = "(?i)review|audit"
+prices = "~/.config/ccost/prices.toml"
+```
+
+## Data layout
+
+Verified against Claude Code 2.1.306. A profile is a Claude Code config dir.
+Under it:
+
+- `projects/<sanitized-cwd>/<session-uuid>.jsonl` is a main-session
+  transcript, one JSON object per line.
+- `projects/<sanitized-cwd>/<session-uuid>/subagents/agent-<id>.jsonl` is one
+  subagent's transcript, with lines in the same shape and
+  `"isSidechain": true`.
+- `.../subagents/agent-<id>.meta.json` holds that agent's metadata:
+  `agentType`, `description` (the Agent call's short description),
+  `spawnDepth` (1 = spawned by the main session, 2 = spawned by a subagent),
+  `toolUseId`, and on depth-2 agents `parentAgentId`.
+
+Billable records are lines with `"type": "assistant"` that carry
+`message.usage`, except those whose `message.model` is `<synthetic>`. The
+fields read are `timestamp`, `sessionId`, `cwd`, `requestId`, `isSidechain`,
+`message.id`, `message.model`, and from `message.usage`: `input_tokens`,
+`output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`,
+`cache_creation.ephemeral_5m_input_tokens`,
+`cache_creation.ephemeral_1h_input_tokens` and `speed`. `usage.iterations`
+repeats the same totals and is ignored.
+
+Every field is optional. The report counts in-window records that lacked
+each field. The effect of a missing field:
+
+| Missing | Effect |
+|---|---|
+| `timestamp` | Record excluded; it cannot be placed in the window. |
+| `message.id` | Deduplicated on `requestId` instead. |
+| `message.id` and `requestId` | Counted without deduplication. |
+| `message.model` | Reported as model `unknown`. |
+| 5m/1h split of cache writes | Unsplit writes priced as 1h in main sessions and 5m in subagents, which is what each writes in practice. |
+
+### How records are counted
+
+One API response is written as several lines, one per content block, with
+the same `message.id`. `ccost` merges lines by `message.id` (falling back to
+`requestId`) across all files, so a response copied into a resumed session's
+file also counts once. When the same response appears in two files, the
+file that sorts first by path keeps it.
+
+The lines of one response do not always carry the same usage. In about a
+third of multi-line responses, earlier lines carry a partial
+`output_tokens` (for example 2, 2, then 271). Counts never decrease within a
+response, so `ccost` keeps the maximum of each field. Taking the first line
+instead undercounts output, by enough to move bucket shares by 3 to 4 points
+on the profiles this was tested on.
+
+A response is in the window if its earliest line's timestamp is in
+`[since, until)`. File mtime is used only to skip files last written more
+than an hour before `since`. Those files cannot hold in-window records.
+
+Lines that fail to parse, such as the last line of a session still being
+written, are counted and skipped.
+
+## Classification
+
+Each response belongs to exactly one bucket:
+
+- `main`: it comes from a session file, not from a subagent file.
+- `review`: it comes from a subagent whose meta `description` matches the
+  review pattern, or whose first user message begins with "Review" or
+  "Adversarial", or contains "try to break". The default pattern is
+  `(?i)review|adversar|verif|re-review|fact-check|audit|try to break`.
+- `other-sub`: every other subagent.
+
+A depth-2 subagent goes in its parent's bucket, whichever bucket its own
+description would give it. A review agent spawned by a non-review agent
+therefore counts as `other-sub`. The parent is found from `parentAgentId` in
+the meta. Without that field, `ccost` searches the sibling agent transcripts
+for a `tool_use` block whose id is the agent's `toolUseId`. If neither finds
+a parent, the agent is classified on its own description, and the report
+counts it as unresolved.
+
+`--list-agents` prints every agent in the window, grouped by bucket, with the
+reason (`description`, `prompt`, `parent <id>`, or `-` for no match), depth,
+type and description. Use it to check the pattern.
+
+Limitation: buckets are assigned per transcript file. The main session's own
+turns that read and answer review findings count as `main`, not `review`.
+Turn-level classification is not implemented.
+
+Descriptions are untrusted text. Before printing, `ccost` replaces control
+and bidirectional-override characters with spaces and truncates to 80
+characters. Project paths, session ids and model names are treated the same
+way.
+
+## Pricing
+
+No dollar price is built in.
+
+**Relative (default).** Each token class is weighted relative to the base
+input price:
+
+| Class | Weight |
+|---|---|
+| input | 1 |
+| output | 5 |
+| cache read | 0.1 |
+| cache write, 5m | 1.25 |
+| cache write, 1h | 2 |
+
+Cost is reported in input-token-equivalents, and shares need no price table.
+The shares are exact when one model dominates. When more than one model
+appears, `ccost` warns that the shares assume equal per-token prices across
+models.
+
+**Dollars (`--prices FILE`).** A TOML table of $/MTok for each model, keyed by
+the exact `message.model` string:
+
+```toml
+[models.claude-opus-5-5]
+input = 0.0          # fill in $/MTok for each class
+output = 0.0
+cache_read = 0.0
+cache_write_5m = 0.0
+cache_write_1h = 0.0
+```
+
+All five rates are required. A model absent from the table is reported as
+unpriced. Its calls and tokens still appear, but it is excluded from dollar
+totals and shares, and `ccost` warns naming it. Prices are never guessed,
+including for a dated variant of a listed model.
+
+## What is not counted
+
+- API calls that Claude Code makes without writing an assistant record, such
+  as background title generation. On the profiles tested, Claude Code's own
+  per-session cost records (`cost-state` lines) put these at about 0.03% of
+  cost.
+- Pricing modes that the record does not identify. `usage.speed` values
+  other than `standard` are counted and warned about but priced at standard
+  rates. Claude Code's `cost-state` lines distinguish 1M-context model
+  variants (`claude-opus-5[1m]`), but `message.model` does not, so
+  long-context pricing is not applied.
+- API usage outside Claude Code.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

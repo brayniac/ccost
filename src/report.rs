@@ -1,0 +1,716 @@
+//! Aggregating records into rows and rendering them.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+
+use serde::Serialize;
+
+use crate::classify::{AgentClass, AgentKey, Bucket, ClassifyStats, ParentLink, Reason};
+use crate::price::{ClassCost, Pricing};
+use crate::scan::{Record, ScanStats, TranscriptFile, Window};
+use crate::transcript::{Tokens, sanitize};
+
+pub const CAVEAT: &str = "Buckets are assigned per transcript file. The main session's own turns \
+that read and answer review findings count as main, not review; turn-level classification is not \
+implemented.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupBy {
+    Bucket,
+    Project,
+    Session,
+    Agent,
+    Model,
+}
+
+/// Tokens and API calls for one model.
+#[derive(Debug, Default, Clone, Copy)]
+struct Usage {
+    tokens: Tokens,
+    calls: u64,
+}
+
+/// Per-model usage, split by bucket.
+#[derive(Debug, Default, Clone)]
+struct Acc {
+    by: HashMap<(Bucket, String), Usage>,
+}
+
+impl Acc {
+    fn add(&mut self, bucket: Bucket, model: &str, tokens: &Tokens) {
+        let u = self.by.entry((bucket, model.to_string())).or_default();
+        u.tokens.add(tokens);
+        u.calls += 1;
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct BucketCost {
+    pub main: f64,
+    pub review: f64,
+    pub other_sub: f64,
+}
+
+impl BucketCost {
+    fn get_mut(&mut self, b: Bucket) -> &mut f64 {
+        match b {
+            Bucket::Main => &mut self.main,
+            Bucket::Review => &mut self.review,
+            Bucket::OtherSub => &mut self.other_sub,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Row {
+    pub key: String,
+    /// Fraction of total priced cost, 0..=1.
+    pub share: f64,
+    /// Priced cost in `Report::unit`.
+    pub cost: f64,
+    pub cost_by_class: ClassCost,
+    pub cost_by_bucket: BucketCost,
+    /// Deduplicated API responses, priced or not.
+    pub calls: u64,
+    pub unpriced_calls: u64,
+    /// Tokens by class, priced or not.
+    pub tokens: Tokens,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRow {
+    pub session: String,
+    pub id: String,
+    pub bucket: Bucket,
+    pub reason: Reason,
+    pub depth: Option<u32>,
+    pub parent: Option<String>,
+    pub parent_link: ParentLink,
+    pub agent_type: Option<String>,
+    /// Sanitized and truncated.
+    pub description: Option<String>,
+    pub calls: u64,
+    pub cost: f64,
+    pub share: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowOut {
+    pub since: Option<String>,
+    pub until: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub profile: String,
+    pub window: WindowOut,
+    pub group_by: GroupBy,
+    /// `input-equivalents` or `usd`.
+    pub unit: &'static str,
+    pub total_cost: f64,
+    pub total_calls: u64,
+    pub buckets: Vec<Row>,
+    pub rows: Vec<Row>,
+    pub rows_omitted: usize,
+    pub rows_omitted_share: f64,
+    pub models: Vec<Row>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<AgentRow>>,
+    pub scan: ScanStats,
+    pub classify: ClassifyStats,
+    pub warnings: Vec<String>,
+    pub caveat: &'static str,
+}
+
+pub struct Inputs<'a> {
+    pub profile: String,
+    pub window: Window,
+    pub group_by: GroupBy,
+    pub top: Option<usize>,
+    pub list_agents: bool,
+    pub pricing: &'a Pricing,
+    pub files: &'a [TranscriptFile],
+    pub records: &'a [Record],
+    /// Bucket of each agent file, keyed as in [`AgentKey`].
+    pub agents: &'a HashMap<AgentKey, AgentClass>,
+    pub scan: ScanStats,
+    pub classify: ClassifyStats,
+}
+
+const UNKNOWN_MODEL: &str = "unknown";
+
+pub fn agent_key(f: &TranscriptFile) -> Option<AgentKey> {
+    let id = f.agent.as_ref()?;
+    Some((f.path.parent()?.to_path_buf(), id.clone()))
+}
+
+pub fn build(i: Inputs<'_>) -> Report {
+    let bucket_of = |f: &TranscriptFile| -> Bucket {
+        match agent_key(f) {
+            None => Bucket::Main,
+            Some(k) => i.agents.get(&k).map_or(Bucket::OtherSub, |a| a.bucket),
+        }
+    };
+
+    let mut groups: HashMap<String, Acc> = HashMap::new();
+    let mut buckets: HashMap<String, Acc> = HashMap::new();
+    let mut models: HashMap<String, Acc> = HashMap::new();
+    let mut per_agent: HashMap<AgentKey, Acc> = HashMap::new();
+    for r in i.records {
+        let f = &i.files[r.file];
+        let bucket = bucket_of(f);
+        let model = r.model.as_deref().unwrap_or(UNKNOWN_MODEL);
+        let key = match i.group_by {
+            GroupBy::Bucket => bucket.name().to_string(),
+            GroupBy::Project => r.cwd.clone().unwrap_or_else(|| f.project_dir.clone()),
+            GroupBy::Session => r.session_id.clone().unwrap_or_else(|| f.session.clone()),
+            GroupBy::Model => model.to_string(),
+            GroupBy::Agent => match agent_key(f) {
+                None => "(main session)".to_string(),
+                Some(k) => match i.agents.get(&k).and_then(|a| a.description.clone()) {
+                    Some(d) => d,
+                    None => format!("(no description) agent-{}", k.1),
+                },
+            },
+        };
+        groups.entry(key).or_default().add(bucket, model, &r.tokens);
+        buckets
+            .entry(bucket.name().to_string())
+            .or_default()
+            .add(bucket, model, &r.tokens);
+        models
+            .entry(model.to_string())
+            .or_default()
+            .add(bucket, model, &r.tokens);
+        if let Some(k) = agent_key(f) {
+            per_agent
+                .entry(k)
+                .or_default()
+                .add(bucket, model, &r.tokens);
+        }
+    }
+
+    let mut bucket_rows = rows(i.pricing, buckets);
+    let total_cost: f64 = bucket_rows.iter().map(|r| r.cost).sum();
+    let total_calls: u64 = bucket_rows.iter().map(|r| r.calls).sum();
+    // Always list all three buckets, in a fixed order.
+    for b in Bucket::ALL {
+        if !bucket_rows.iter().any(|r| r.key == b.name()) {
+            bucket_rows.push(empty_row(b.name()));
+        }
+    }
+    bucket_rows.sort_by_key(|r| Bucket::ALL.iter().position(|b| b.name() == r.key));
+
+    let mut group_rows = if i.group_by == GroupBy::Bucket {
+        bucket_rows.clone()
+    } else {
+        rows(i.pricing, groups)
+    };
+    let mut model_rows = rows(i.pricing, models);
+    for r in group_rows
+        .iter_mut()
+        .chain(bucket_rows.iter_mut())
+        .chain(model_rows.iter_mut())
+    {
+        r.share = share(r.cost, total_cost);
+        r.key = sanitize(&r.key);
+    }
+
+    let mut rows_omitted = 0;
+    let mut rows_omitted_share = 0.0;
+    if let Some(n) = i.top
+        && i.group_by != GroupBy::Bucket
+        && group_rows.len() > n
+    {
+        let rest = group_rows.split_off(n);
+        rows_omitted = rest.len();
+        rows_omitted_share = rest.iter().map(|r| r.share).sum();
+    }
+
+    let agents = i.list_agents.then(|| {
+        let mut out: Vec<AgentRow> = per_agent
+            .into_iter()
+            .map(|(k, acc)| {
+                let class = i.agents.get(&k);
+                let mut row = row(i.pricing, String::new(), &acc);
+                row.share = share(row.cost, total_cost);
+                let session =
+                    k.0.parent()
+                        .and_then(|p| p.file_name())
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                AgentRow {
+                    session: sanitize(&session),
+                    id: sanitize(&k.1),
+                    bucket: class.map_or(Bucket::OtherSub, |c| c.bucket),
+                    reason: class.map_or(Reason::NoMatch, |c| c.reason),
+                    depth: class.and_then(|c| c.depth),
+                    parent: class.and_then(|c| c.parent.as_deref().map(sanitize)),
+                    parent_link: class.map_or(ParentLink::None, |c| c.parent_link),
+                    agent_type: class.and_then(|c| c.agent_type.as_deref().map(sanitize)),
+                    description: class.and_then(|c| c.description.as_deref().map(sanitize)),
+                    calls: row.calls,
+                    cost: row.cost,
+                    share: row.share,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.bucket
+                .cmp(&b.bucket)
+                .then(b.cost.total_cmp(&a.cost))
+                .then(a.id.cmp(&b.id))
+        });
+        out
+    });
+
+    let warnings = warnings(i.pricing, &model_rows, &i.scan, &i.classify);
+    Report {
+        profile: i.profile,
+        window: WindowOut {
+            since: i.window.since.map(|t| t.to_string()),
+            until: i.window.until.map(|t| t.to_string()),
+        },
+        group_by: i.group_by,
+        unit: i.pricing.unit(),
+        total_cost,
+        total_calls,
+        buckets: bucket_rows,
+        rows: group_rows,
+        rows_omitted,
+        rows_omitted_share,
+        models: model_rows,
+        agents,
+        scan: i.scan,
+        classify: i.classify,
+        warnings,
+        caveat: CAVEAT,
+    }
+}
+
+fn share(cost: f64, total: f64) -> f64 {
+    if total > 0.0 { cost / total } else { 0.0 }
+}
+
+fn empty_row(key: &str) -> Row {
+    Row {
+        key: key.to_string(),
+        share: 0.0,
+        cost: 0.0,
+        cost_by_class: ClassCost::default(),
+        cost_by_bucket: BucketCost::default(),
+        calls: 0,
+        unpriced_calls: 0,
+        tokens: Tokens::default(),
+    }
+}
+
+fn row(pricing: &Pricing, key: String, acc: &Acc) -> Row {
+    let mut r = empty_row(&key);
+    for ((bucket, model), u) in &acc.by {
+        r.calls += u.calls;
+        r.tokens.add(&u.tokens);
+        match pricing.cost(model, &u.tokens) {
+            Some(c) => {
+                r.cost_by_class.add(&c);
+                *r.cost_by_bucket.get_mut(*bucket) += c.total();
+            }
+            None => r.unpriced_calls += u.calls,
+        }
+    }
+    r.cost = r.cost_by_class.total();
+    r
+}
+
+/// Rows sorted by cost, then calls, then key.
+fn rows(pricing: &Pricing, groups: HashMap<String, Acc>) -> Vec<Row> {
+    let mut out: Vec<Row> = groups
+        .into_iter()
+        .map(|(k, acc)| row(pricing, k, &acc))
+        .collect();
+    out.sort_by(|a, b| {
+        b.cost
+            .total_cmp(&a.cost)
+            .then(b.calls.cmp(&a.calls))
+            .then(a.key.cmp(&b.key))
+    });
+    out
+}
+
+fn warnings(
+    pricing: &Pricing,
+    models: &[Row],
+    scan: &ScanStats,
+    classify: &ClassifyStats,
+) -> Vec<String> {
+    let mut w = Vec::new();
+    let calls: u64 = models.iter().map(|m| m.calls).sum();
+    match pricing {
+        Pricing::Relative if models.len() > 1 => {
+            let list: Vec<String> = models
+                .iter()
+                .map(|m| format!("{} {:.1}%", m.key, pct(m.calls, calls)))
+                .collect();
+            w.push(format!(
+                "{} models appear (share of calls: {}). Relative shares assume equal per-token \
+                 prices across models; use --prices for a per-model estimate.",
+                models.len(),
+                list.join(", ")
+            ));
+        }
+        Pricing::Dollars(_) => {
+            let unpriced: Vec<String> = models
+                .iter()
+                .filter(|m| m.unpriced_calls > 0)
+                .map(|m| format!("{} ({} calls)", m.key, m.unpriced_calls))
+                .collect();
+            if !unpriced.is_empty() {
+                w.push(format!(
+                    "no price for {}; excluded from dollar totals and shares.",
+                    unpriced.join(", ")
+                ));
+            }
+        }
+        _ => {}
+    }
+    if scan.nonstandard_speed > 0 {
+        w.push(format!(
+            "{} responses have a usage.speed other than \"standard\"; they are priced at standard \
+             rates.",
+            scan.nonstandard_speed
+        ));
+    }
+    if scan.sidechain_mismatch > 0 {
+        w.push(format!(
+            "{} responses have an isSidechain value that disagrees with their file's location; \
+             they are bucketed by location.",
+            scan.sidechain_mismatch
+        ));
+    }
+    if scan.missing.cache_creation_split > 0 {
+        w.push(format!(
+            "{} responses lack a 5m/1h cache-write split; their writes are priced as 1h in main \
+             sessions and 5m in subagents.",
+            scan.missing.cache_creation_split
+        ));
+    }
+    if classify.parent_unresolved > 0 {
+        w.push(format!(
+            "{} depth-2 agents have no resolvable parent and are classified on their own \
+             description.",
+            classify.parent_unresolved
+        ));
+    }
+    w
+}
+
+fn pct(n: u64, d: u64) -> f64 {
+    if d == 0 {
+        0.0
+    } else {
+        100.0 * n as f64 / d as f64
+    }
+}
+
+fn fmt_cost(unit: &str, v: f64) -> String {
+    if unit == "usd" {
+        return format!("${}", group_digits(&format!("{v:.2}")));
+    }
+    if v >= 1e9 {
+        format!("{:.2}G", v / 1e9)
+    } else if v >= 1e6 {
+        format!("{:.1}M", v / 1e6)
+    } else if v >= 1e3 {
+        format!("{:.1}k", v / 1e3)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+fn group_digits(s: &str) -> String {
+    let (int, frac) = s.split_once('.').map_or((s, None), |(a, b)| (a, Some(b)));
+    let mut out = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(f);
+    }
+    out
+}
+
+fn fmt_pct(part: f64, whole: f64) -> String {
+    format!("{:.1}%", 100.0 * share(part, whole))
+}
+
+/// A column-aligned text table.
+struct Table {
+    rows: Vec<Vec<String>>,
+    /// Per column: right-aligned if true.
+    right: Vec<bool>,
+}
+
+impl Table {
+    fn render(&self, out: &mut String) {
+        let width: Vec<usize> = (0..self.right.len())
+            .map(|c| {
+                self.rows
+                    .iter()
+                    .map(|r| r.get(c).map_or(0, |s| s.chars().count()))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        for r in &self.rows {
+            let mut line = String::new();
+            for (c, cell) in r.iter().enumerate() {
+                if c > 0 {
+                    line.push_str("  ");
+                }
+                if self.right[c] {
+                    let _ = write!(line, "{cell:>w$}", w = width[c]);
+                } else {
+                    let _ = write!(line, "{cell:<w$}", w = width[c]);
+                }
+            }
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+    }
+}
+
+pub fn render(r: &Report) -> String {
+    let mut out = String::new();
+    let cost_col = if r.unit == "usd" { "USD" } else { "INPUT-EQ" };
+    let first = match r.group_by {
+        GroupBy::Bucket => "BUCKET",
+        GroupBy::Project => "PROJECT",
+        GroupBy::Session => "SESSION",
+        GroupBy::Agent => "AGENT",
+        GroupBy::Model => "MODEL",
+    };
+    let by_bucket = r.group_by != GroupBy::Bucket;
+    let mut header: Vec<String> = [first, "SHARE", cost_col, "CALLS"]
+        .map(String::from)
+        .to_vec();
+    if by_bucket {
+        header.extend(["MAIN", "REVIEW", "OTHER-SUB"].map(String::from));
+    }
+    header.extend(["CACHE-READ", "CACHE-WRITE", "OUTPUT", "INPUT"].map(String::from));
+    let mut right = vec![true; header.len()];
+    right[0] = false;
+    let mut t = Table {
+        rows: vec![header],
+        right,
+    };
+    let mut partly_unpriced = false;
+    for row in &r.rows {
+        let c = &row.cost_by_class;
+        let cost = if row.calls > 0 && row.unpriced_calls == row.calls {
+            "unpriced".to_string()
+        } else if row.unpriced_calls > 0 {
+            partly_unpriced = true;
+            format!("{}*", fmt_cost(r.unit, row.cost))
+        } else {
+            fmt_cost(r.unit, row.cost)
+        };
+        let mut cells = vec![
+            row.key.clone(),
+            format!("{:.1}%", 100.0 * row.share),
+            cost,
+            group_digits(&row.calls.to_string()),
+        ];
+        if by_bucket {
+            let b = &row.cost_by_bucket;
+            for v in [b.main, b.review, b.other_sub] {
+                cells.push(fmt_pct(v, row.cost));
+            }
+        }
+        for v in [
+            c.cache_read,
+            c.cache_write_5m + c.cache_write_1h,
+            c.output,
+            c.input,
+        ] {
+            cells.push(fmt_pct(v, row.cost));
+        }
+        t.rows.push(cells);
+    }
+    t.render(&mut out);
+    if partly_unpriced {
+        let _ = writeln!(out, "* excludes calls to unpriced models");
+    }
+    if r.rows_omitted > 0 {
+        let _ = writeln!(
+            out,
+            "({} more rows, {:.1}% of cost; raise --top to show them)",
+            r.rows_omitted,
+            100.0 * r.rows_omitted_share
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\n{}token-class columns are percentages of the row's cost.",
+        if by_bucket {
+            "MAIN/REVIEW/OTHER-SUB and the "
+        } else {
+            "The "
+        }
+    );
+
+    if let Some(agents) = &r.agents {
+        render_agents(&mut out, agents, r.unit);
+    }
+
+    let s = &r.scan;
+    let c = &r.classify;
+    let mut f = String::new();
+    let _ = writeln!(f, "profile   {}", r.profile);
+    let _ = writeln!(
+        f,
+        "window    {} .. {} (record timestamps, UTC, end exclusive)",
+        r.window.since.as_deref().unwrap_or("start"),
+        r.window.until.as_deref().unwrap_or("now")
+    );
+    let _ = writeln!(
+        f,
+        "total     {} {}, {} API calls",
+        fmt_cost(r.unit, r.total_cost),
+        r.unit,
+        group_digits(&r.total_calls.to_string())
+    );
+    let _ = writeln!(
+        f,
+        "files     {} found, {} scanned, {} skipped by mtime, {} unreadable",
+        s.files_found, s.files_scanned, s.files_skipped_by_mtime, s.files_unreadable
+    );
+    let _ = writeln!(
+        f,
+        "lines     {} read, {} unparseable (skipped), {} synthetic (skipped)",
+        group_digits(&s.lines.to_string()),
+        s.unparseable_lines,
+        s.synthetic_lines
+    );
+    let _ = writeln!(
+        f,
+        "records   {} billable lines, {} duplicate lines removed, {} responses outside window, {} in window",
+        group_digits(&s.billable_lines.to_string()),
+        group_digits(&s.duplicates_removed.to_string()),
+        group_digits(&s.out_of_window.to_string()),
+        group_digits(&s.records.to_string())
+    );
+    let m = &s.missing;
+    let missing: Vec<String> = [
+        ("timestamp (excluded)", m.timestamp),
+        ("message.id", m.message_id),
+        ("message.id and requestId", m.dedup_key),
+        ("model", m.model),
+        ("cache_creation split", m.cache_creation_split),
+        ("sessionId", m.session_id),
+        ("cwd", m.cwd),
+        ("isSidechain", m.is_sidechain),
+    ]
+    .iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(k, n)| format!("{k} {n}"))
+    .collect();
+    let _ = writeln!(
+        f,
+        "missing   {}",
+        if missing.is_empty() {
+            "no in-window record lacked a field the classifier uses".to_string()
+        } else {
+            missing.join(", ")
+        }
+    );
+    let _ = writeln!(
+        f,
+        "agents    {} classified; meta missing {}, unparseable {}, without description {}, \
+         without spawnDepth {}; depth-2 {} (parent via parentAgentId {}, via toolUseId {}, \
+         unresolved {})",
+        c.agents,
+        c.meta_missing,
+        c.meta_unparseable,
+        c.description_missing,
+        c.spawn_depth_missing,
+        c.depth2,
+        c.parent_via_meta,
+        c.parent_via_tool_use,
+        c.parent_unresolved
+    );
+    out.push('\n');
+    out.push_str(&f);
+    for w in &r.warnings {
+        let _ = writeln!(out, "warning: {w}");
+    }
+    let _ = writeln!(out, "caveat: {}", r.caveat);
+    out
+}
+
+fn render_agents(out: &mut String, agents: &[AgentRow], unit: &str) {
+    let mut by_bucket: BTreeMap<Bucket, Vec<&AgentRow>> = BTreeMap::new();
+    for a in agents {
+        by_bucket.entry(a.bucket).or_default().push(a);
+    }
+    for (bucket, list) in by_bucket {
+        let title = match bucket {
+            Bucket::Review => "review agents (matched)",
+            _ => "other-sub agents (not matched)",
+        };
+        let _ = writeln!(out, "\n{title}: {}", list.len());
+        let mut t = Table {
+            rows: vec![
+                [
+                    "SHARE",
+                    if unit == "usd" { "USD" } else { "INPUT-EQ" },
+                    "CALLS",
+                    "REASON",
+                    "DEPTH",
+                    "TYPE",
+                    "DESCRIPTION",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ],
+            right: vec![true, true, true, false, true, false, false],
+        };
+        for a in list {
+            let reason = match (a.reason, &a.parent) {
+                (Reason::Parent, Some(p)) => format!("parent {p}"),
+                (Reason::Description, _) => "description".into(),
+                (Reason::Prompt, _) => "prompt".into(),
+                (Reason::Parent, None) => "parent".into(),
+                (Reason::NoMatch, _) => "-".into(),
+            };
+            t.rows.push(vec![
+                format!("{:.2}%", 100.0 * a.share),
+                fmt_cost(unit, a.cost),
+                a.calls.to_string(),
+                reason,
+                a.depth.map_or("-".into(), |d| d.to_string()),
+                a.agent_type.clone().unwrap_or_else(|| "-".into()),
+                a.description
+                    .clone()
+                    .unwrap_or_else(|| format!("(no description) agent-{}", a.id)),
+            ]);
+        }
+        t.render(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digits() {
+        assert_eq!(group_digits("1234567.89"), "1,234,567.89");
+        assert_eq!(group_digits("123"), "123");
+        assert_eq!(group_digits("1000"), "1,000");
+    }
+}
