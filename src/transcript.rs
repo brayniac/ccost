@@ -2,8 +2,9 @@
 //!
 //! Every field is optional because Claude Code versions add and remove
 //! fields. Message content is deserialized only by `ContentLine`. Of the
-//! fields read, only `description`, `agentType`, `cwd`, `sessionId` and
-//! `model` are printed, and callers must pass each through [`sanitize`].
+//! fields read, only `description`, `agentType`, `parentAgentId`, `cwd`,
+//! `sessionId` and `model` are printed, and callers must pass each through
+//! [`sanitize`].
 
 use std::io::{self, BufRead};
 
@@ -185,7 +186,7 @@ pub struct AgentMeta {
     pub spawn_depth: Option<u32>,
     #[serde(rename = "toolUseId")]
     pub tool_use_id: Option<String>,
-    /// Present on every depth-2 meta seen (Claude Code 2.1.281 to 2.1.306).
+    /// Present on every depth-2 meta seen (Claude Code 2.1.281 to 2.1.301).
     #[serde(rename = "parentAgentId")]
     pub parent_agent_id: Option<String>,
 }

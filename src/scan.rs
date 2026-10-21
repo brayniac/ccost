@@ -287,9 +287,11 @@ fn mtime_before(path: &Path, cutoff: Timestamp) -> bool {
 ///
 /// Deduplication is global so that a response copied into another file (a
 /// resumed session, a fork agent) counts once. The response is attributed
-/// to the file holding its earliest line; on a tie, to the file that comes
-/// first in `files` (sorted by path from [`discover`]), so attribution does
-/// not depend on thread scheduling.
+/// to the file holding its earliest line; on equal timestamps, to a
+/// main-session file over a subagent file, then to the file that comes first
+/// in `files` (sorted by path from [`discover`]), so attribution does not
+/// depend on thread scheduling. `sessionId` and `cwd`, and whether they were
+/// missing, come from the owning line.
 pub fn scan(files: &[TranscriptFile], window: Window) -> (Vec<Record>, ScanStats) {
     let cutoff = window.since.and_then(|s| s.checked_sub(MTIME_SLACK).ok());
     let results: Vec<Option<io::Result<FileScan>>> = files
@@ -337,19 +339,24 @@ pub fn scan(files: &[TranscriptFile], window: Window) -> (Vec<Record>, ScanStats
                     stats.duplicates_removed += 1;
                     let kept = &mut merged[i];
                     kept.tokens.max_assign(&rec.tokens);
-                    // The file holding the earliest line owns the response.
-                    // A fork agent's transcript repeats the spawning
-                    // response from the main session with a later
-                    // timestamp; a resumed session's copy keeps the
-                    // original timestamp and so stays with the file that
-                    // sorts first.
-                    if rec.ts.is_some_and(|t| kept.ts.is_none_or(|k| t < k)) {
+                    // Ownership goes to the earliest line; on equal
+                    // timestamps, to a main-session file over a subagent
+                    // file, then to the file seen first. A fork agent copies
+                    // the spawning response's tool_use line with its
+                    // original timestamp, and a resumed session copies
+                    // lines with their original timestamps.
+                    let rank = |r: &Record| (r.ts.is_none(), r.ts, files[r.file].agent.is_some());
+                    let moved = rank(&rec) < rank(kept);
+                    let owner_bits = missing::SESSION_ID | missing::CWD;
+                    let rest = rec.missing & !missing::TIMESTAMP & !owner_bits;
+                    if moved {
                         kept.ts = rec.ts;
                         kept.file = rec.file;
                         kept.session_id = rec.session_id;
                         kept.cwd = rec.cwd;
+                        kept.missing = (kept.missing & !owner_bits) | (rec.missing & owner_bits);
                     }
-                    kept.missing |= rec.missing & !missing::TIMESTAMP;
+                    kept.missing |= rest;
                     if kept.ts.is_some() {
                         kept.missing &= !missing::TIMESTAMP;
                     }

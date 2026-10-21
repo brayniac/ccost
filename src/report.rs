@@ -406,7 +406,7 @@ fn warnings(
     if classify.parent_unresolved > 0 {
         w.push(format!(
             "{} depth-2 agents have no resolvable parent and are classified on their own \
-             description.",
+             description and prompt.",
             classify.parent_unresolved
         ));
     }

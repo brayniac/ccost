@@ -67,8 +67,9 @@ Under it:
   `agentType`, `description` (the Agent call's short description),
   `spawnDepth` (1 = spawned by the main session, 2 = spawned by a subagent),
   `toolUseId`, and on depth-2 agents `parentAgentId`. Fork agents
-  (`agentType: fork`) copy the spawning response from the main session into
-  their own transcript.
+  (`agentType: fork`) copy the `tool_use` line of the main-session response
+  that spawned them into their own transcript, with its original timestamp
+  and a partial `output_tokens`.
 
 Billable records are lines with `"type": "assistant"` that carry
 `message.usage`, except those whose `message.model` is `<synthetic>`. The
@@ -95,17 +96,18 @@ each field. The effect of a missing field:
 One API response is written as several lines, one per content block, with
 the same `message.id`. `ccost` merges lines by `message.id` (falling back to
 `requestId`) across all files, so a response copied into another file counts
-once. Resumed sessions and fork agents both copy responses. A response
-belongs to the file holding its earliest line. A fork agent's copy of the
-main session's response is written later, so the response stays with the
-main session. A resumed session's copy keeps the original timestamp; on a
-tie, the file that sorts first by path keeps it.
+once. Resumed sessions and fork agents both copy response lines, keeping
+their original timestamps. A response belongs to the file holding its
+earliest line. On equal timestamps a main-session file wins over a subagent
+file, so a fork's copy stays with the main session; between two files of the
+same kind, the file that sorts first by path wins.
 
 The lines of one response do not always carry the same usage. On the two
 profiles tested, earlier lines carry a partial `output_tokens` (for example
-2, 2, then 271) in 38% and 50% of multi-line responses. No other usage
-field differs between lines. Counts never decrease within a
-response, so `ccost` keeps the maximum of each field. Taking the first line
+2, 2, then 271) in 38% and 50% of multi-line responses. Within one file,
+no other token count differs between lines; `speed` and some other fields
+appear only on the final line. Counts never decrease within a response, so
+`ccost` keeps the maximum of each field. Taking the first line
 instead undercounts output, by enough to move bucket shares by 3 to 4 points
 on the profiles this was tested on.
 
@@ -136,7 +138,8 @@ therefore counts as `other-sub`. The parent is found from `parentAgentId` in
 the meta. Without that field, `ccost` searches the sibling agent transcripts
 and the main session transcript for a `tool_use` block whose id is the
 agent's `toolUseId`. A match in the main session means the main session
-spawned the agent, so it is classified as depth 1. If neither finds a
+spawned the agent; it is classified on its own description and prompt, and
+the report counts it under "spawned by main session". If neither finds a
 parent, the agent is classified on its own description and prompt, and the
 report counts it as unresolved. An agent with `parentAgentId` but no
 `spawnDepth` is treated as depth 2.
@@ -172,8 +175,8 @@ input price:
 
 Cost is reported in input-token-equivalents, and shares need no price table.
 The shares equal dollar shares when every model in the window has these
-price ratios and the same input price. When more than one model appears, `ccost` warns
-that the shares assume equal per-token prices across models.
+price ratios and the same input price. When more than one model appears,
+`ccost` warns that the shares assume equal per-token prices across models.
 
 **Dollars (`--prices FILE`).** A TOML table of $/MTok for each model, keyed by
 the exact `message.model` string:

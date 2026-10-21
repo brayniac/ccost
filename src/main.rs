@@ -157,11 +157,7 @@ fn main() -> Result<()> {
         },
     };
 
-    if let (Some(s), Some(u)) = (window.since, window.until)
-        && u <= s
-    {
-        bail!("--until ({u}) must be after --since ({s})");
-    }
+    check_window(&window)?;
 
     let prices = match (cli.prices.as_deref(), &config.prices) {
         (Some(p), _) => Some(expand(p)),
@@ -203,6 +199,15 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn check_window(w: &Window) -> Result<()> {
+    if let (Some(s), Some(u)) = (w.since, w.until)
+        && u <= s
+    {
+        bail!("--until ({u}) must be after --since ({s})");
+    }
+    Ok(())
+}
+
 fn check_profile(profile: &Path) -> Result<()> {
     if !profile.join("projects").is_dir() {
         bail!(
@@ -232,5 +237,29 @@ mod tests {
         assert!(parse_when("last week", now).is_err());
         assert!(parse_when("-3d", now).is_err());
         assert!(parse_when("200000000000000d", now).is_err());
+    }
+
+    #[test]
+    fn until_must_be_after_since() {
+        let t = |s: &str| Some(s.parse::<Timestamp>().unwrap());
+        let w = |since, until| Window { since, until };
+        assert!(check_window(&w(t("2026-10-14T00:00:00Z"), t("2026-10-15T00:00:00Z"))).is_ok());
+        assert!(check_window(&w(t("2026-10-14T00:00:00Z"), t("2026-10-14T00:00:00Z"))).is_err());
+        assert!(check_window(&w(t("2026-10-15T00:00:00Z"), t("2026-10-14T00:00:00Z"))).is_err());
+        assert!(check_window(&w(None, t("2026-10-14T00:00:00Z"))).is_ok());
+    }
+
+    #[test]
+    fn config_prices_path_resolves_against_config_dir() {
+        let c = Config {
+            dir: Some(PathBuf::from("/etc/ccost")),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.resolve("prices.toml"),
+            PathBuf::from("/etc/ccost/prices.toml")
+        );
+        assert_eq!(c.resolve("/abs/p.toml"), PathBuf::from("/abs/p.toml"));
+        assert!(c.resolve("~/p.toml").is_absolute());
     }
 }

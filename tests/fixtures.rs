@@ -213,13 +213,20 @@ fn edit_meta(
     std::fs::write(&path, v.to_string()).unwrap();
 }
 
-fn classify(profile: &Path, id: &str) -> ccost::classify::AgentClass {
+fn classify_with_stats(
+    profile: &Path,
+    id: &str,
+) -> (ccost::classify::AgentClass, ccost::classify::ClassifyStats) {
     let c = Classifier::new(DEFAULT_REVIEW_PATTERN).unwrap();
     let mut ac = AgentClassifier::new(&c);
     let dir = subagents(profile);
     ac.classify(&dir, id);
-    let (agents, _) = ac.into_agents();
-    agents[&(dir, id.to_string())].clone()
+    let (agents, stats) = ac.into_agents();
+    (agents[&(dir, id.to_string())].clone(), stats)
+}
+
+fn classify(profile: &Path, id: &str) -> ccost::classify::AgentClass {
+    classify_with_stats(profile, id).0
 }
 
 #[test]
@@ -310,6 +317,21 @@ fn unknown_model_is_unpriced() {
         "{:?}",
         r.warnings
     );
+    let agents = r.agents.as_ref().unwrap();
+    assert_eq!(
+        agents
+            .iter()
+            .find(|a| a.id == CHILD)
+            .unwrap()
+            .unpriced_calls,
+        2
+    );
+    let text = ccost::report::render(&r);
+    let line = text
+        .lines()
+        .find(|l| l.contains("Find call sites"))
+        .unwrap();
+    assert!(line.contains("unpriced"), "{line}");
     // The unpriced child's tokens are still reported.
     assert_eq!(review.tokens.output, 2401 + 230 + 177 + 251 + 271);
 }
@@ -366,8 +388,8 @@ fn truncated_line_with_invalid_utf8_keeps_rest_of_file() {
 
 #[test]
 fn copied_response_stays_with_earliest_file() {
-    // A fork agent's transcript repeats the main session's spawning response
-    // later, with a partial usage. Agent files sort before the session file.
+    // A copy of a main-session line with a later timestamp and a partial
+    // usage, in an agent file, which sorts before the session file.
     let dir = copy_fixture();
     let text = std::fs::read_to_string(main_file(dir.path())).unwrap();
     let line = text.lines().find(|l| l.contains("ELBt5o")).unwrap();
@@ -413,7 +435,8 @@ fn printed_strings_are_sanitized() {
 
 #[test]
 fn mtime_slightly_before_window_is_still_scanned() {
-    // Within MTIME_SLACK of `since`, a file may still hold in-window records.
+    // After a clock change, a file with an mtime within MTIME_SLACK before
+    // `since` may still hold in-window records.
     let dir = copy_fixture();
     let since: jiff::Timestamp = "2026-09-28T17:05:00Z".parse().unwrap();
     let mtime = since
@@ -461,7 +484,8 @@ fn tool_use_in_main_session_means_depth_one() {
         m.remove("parentAgentId");
         m.insert("toolUseId".into(), "toolu_0189vozmtxcYZE5S3Vq93rxx".into());
     });
-    let c = classify(dir.path(), CHILD);
+    let (c, stats) = classify_with_stats(dir.path(), CHILD);
+    assert_eq!(stats.parent_main_session, 1);
     assert_eq!(c.parent_link, ParentLink::MainSession);
     assert_eq!(c.parent, None);
     assert_eq!(c.bucket, Bucket::OtherSub);
@@ -479,4 +503,87 @@ fn empty_window_total_is_positive_zero() {
     let text = ccost::report::render(&r);
     let total = text.lines().find(|l| l.starts_with("total")).unwrap();
     assert!(total.starts_with("total     0 "), "{total}");
+}
+
+#[test]
+fn copied_line_with_equal_timestamp_stays_with_main_session() {
+    // A fork agent copies the spawning response's tool_use line with the
+    // same timestamp. Make that line the main response's only line, so the
+    // copy ties the original; the agent file sorts first.
+    let dir = copy_fixture();
+    let main = main_file(dir.path());
+    let text = std::fs::read_to_string(&main).unwrap();
+    let elb: Vec<&str> = text.lines().filter(|l| l.contains("ELBt5o")).collect();
+    let last = *elb.last().unwrap();
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|l| !l.contains("ELBt5o") || l.trim_end() == last)
+        .collect();
+    std::fs::write(&main, kept).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(last).unwrap();
+    v["isSidechain"] = true.into();
+    append(&agent_file(dir.path(), OTHER), format!("{v}\n").as_bytes());
+
+    let r = analyze(dir.path(), Window::default(), &Pricing::Relative);
+    assert_eq!(bucket(&r, Bucket::Main).calls, 2);
+    assert_eq!(bucket(&r, Bucket::OtherSub).calls, 2);
+}
+
+#[test]
+fn parent_agent_id_without_spawn_depth_inherits() {
+    let dir = copy_fixture();
+    edit_meta(dir.path(), CHILD, |m| {
+        m.remove("spawnDepth");
+    });
+    let c = classify(dir.path(), CHILD);
+    assert_eq!(c.parent_link, ParentLink::MetaParentId);
+    assert_eq!(c.bucket, Bucket::Review);
+}
+
+#[test]
+fn agent_named_main_session_does_not_merge_with_main() {
+    let dir = copy_fixture();
+    edit_meta(dir.path(), OTHER, |m| {
+        m.insert("description".into(), "(main session)".into());
+    });
+    let r = ccost::analyze(&ccost::Options {
+        profile: dir.path(),
+        window: Window::default(),
+        group_by: GroupBy::Agent,
+        top: None,
+        pricing: &Pricing::Relative,
+        review_pattern: DEFAULT_REVIEW_PATTERN,
+        list_agents: false,
+    })
+    .unwrap();
+    let main = r
+        .rows
+        .iter()
+        .find(|row| row.key == "(main session)")
+        .unwrap();
+    assert_eq!(main.calls, 2);
+    let agent = r
+        .rows
+        .iter()
+        .find(|row| row.key == "(main session) [agent]")
+        .unwrap();
+    assert_eq!(agent.calls, 2);
+}
+
+#[test]
+fn model_keys_are_sanitized() {
+    let dir = copy_fixture();
+    let path = agent_file(dir.path(), OTHER);
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "\"model\":\"claude-fable-5-1\"",
+        "\"model\":\"evil\\u001b[2Jmodel\"",
+    );
+    std::fs::write(&path, text).unwrap();
+    let r = analyze(dir.path(), Window::default(), &Pricing::Relative);
+    assert!(
+        r.models.iter().any(|m| m.key == "evil [2Jmodel"),
+        "{:?}",
+        r.models.iter().map(|m| &m.key).collect::<Vec<_>>()
+    );
+    assert!(r.models.iter().all(|m| !m.key.contains('\u{1b}')));
 }
