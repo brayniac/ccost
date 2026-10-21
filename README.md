@@ -105,9 +105,10 @@ same kind, the file that sorts first by path wins.
 The lines of one response do not always carry the same usage. On the two
 profiles tested, earlier lines carry a partial `output_tokens` (for example
 2, 2, then 271) in 38% and 50% of multi-line responses. Within one file,
-no other token count differs between lines; `speed` and some other fields
-appear only on the final line. Counts never decrease within a response, so
-`ccost` keeps the maximum of each field. Taking the first line
+no other field that `ccost` reads differs between lines, except that `speed`
+appears only on the final line or lines. Within one file, counts never
+decrease; a copy in another file can carry zeros. `ccost` keeps the maximum
+of each field. Taking the first line
 instead undercounts output, by enough to move bucket shares by 3 to 4 points
 on the profiles this was tested on.
 
