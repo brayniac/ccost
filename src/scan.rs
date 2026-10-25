@@ -289,9 +289,10 @@ fn mtime_before(path: &Path, cutoff: Timestamp) -> bool {
 /// resumed session, a fork agent) counts once. The response is attributed
 /// to the file holding its earliest line; on equal timestamps, to a
 /// main-session file over a subagent file, then to the file that comes first
-/// in `files` (sorted by path from [`discover`]), so attribution does not
-/// depend on thread scheduling. `sessionId` and `cwd`, and whether they were
-/// missing, come from the owning line.
+/// in `files`. Pass `files` sorted by path, as `analyze` does, so
+/// attribution does not depend on thread scheduling or profile order.
+/// `sessionId` and `cwd`, and whether they were missing, come from the
+/// owning line.
 pub fn scan(files: &[TranscriptFile], window: Window) -> (Vec<Record>, ScanStats) {
     let cutoff = window.since.and_then(|s| s.checked_sub(MTIME_SLACK).ok());
     let results: Vec<Option<io::Result<FileScan>>> = files

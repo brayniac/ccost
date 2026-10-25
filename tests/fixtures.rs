@@ -14,7 +14,7 @@ use ccost::classify::{
     AgentClassifier, Bucket, Classifier, DEFAULT_REVIEW_PATTERN, ParentLink, Reason,
 };
 use ccost::price::Pricing;
-use ccost::report::{GroupBy, Report};
+use ccost::report::{GroupBy, Period, Report};
 use ccost::scan::{self, Window};
 
 const SESSION: &str = "326c020d-d63a-4686-8973-836d6aef7efa";
@@ -58,9 +58,10 @@ fn ts(s: &str) -> Option<jiff::Timestamp> {
 
 fn analyze(profile: &Path, window: Window, pricing: &Pricing) -> Report {
     ccost::analyze(&ccost::Options {
-        profile,
+        profiles: &[profile.to_path_buf()],
         window,
         group_by: GroupBy::Bucket,
+        per: None,
         top: None,
         pricing,
         review_pattern: DEFAULT_REVIEW_PATTERN,
@@ -414,10 +415,12 @@ fn printed_strings_are_sanitized() {
     edit_meta(dir.path(), OTHER, |m| {
         m.insert("description".into(), evil.into());
     });
+    let profiles = [dir.path().to_path_buf()];
     let opts = |by| ccost::Options {
-        profile: dir.path(),
+        profiles: &profiles,
         window: Window::default(),
         group_by: by,
+        per: None,
         top: None,
         pricing: &Pricing::Relative,
         review_pattern: DEFAULT_REVIEW_PATTERN,
@@ -547,9 +550,10 @@ fn agent_named_main_session_does_not_merge_with_main() {
         m.insert("description".into(), "(main session)".into());
     });
     let r = ccost::analyze(&ccost::Options {
-        profile: dir.path(),
+        profiles: &[dir.path().to_path_buf()],
         window: Window::default(),
         group_by: GroupBy::Agent,
+        per: None,
         top: None,
         pricing: &Pricing::Relative,
         review_pattern: DEFAULT_REVIEW_PATTERN,
@@ -586,4 +590,220 @@ fn model_keys_are_sanitized() {
         r.models.iter().map(|m| &m.key).collect::<Vec<_>>()
     );
     assert!(r.models.iter().all(|m| !m.key.contains('\u{1b}')));
+}
+
+#[test]
+fn repo_rows_split_by_month() {
+    // A response from a later month, run in a repository with a remote. The
+    // fixture's own records ran in /work/proj, which is not a repository.
+    let dir = copy_fixture();
+    let repo = dir.path().join("src/proj");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:o/proj.git\n",
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(main_file(dir.path())).unwrap();
+    let line = text.lines().find(|l| l.contains("ELBt5o")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+    v["timestamp"] = "2026-10-02T00:00:00.000Z".into();
+    v["message"]["id"] = "msg_october".into();
+    v["requestId"] = "req_october".into();
+    v["cwd"] = repo.join("sub").to_string_lossy().into_owned().into();
+    // The main file ends in a truncated line with no newline.
+    append(&main_file(dir.path()), format!("\n{v}\n").as_bytes());
+
+    let r = ccost::analyze(&ccost::Options {
+        profiles: &[dir.path().to_path_buf()],
+        window: Window::default(),
+        group_by: GroupBy::Repo,
+        per: Some(Period::Month),
+        top: None,
+        pricing: &Pricing::Relative,
+        review_pattern: DEFAULT_REVIEW_PATTERN,
+        list_agents: false,
+    })
+    .unwrap();
+    assert_eq!(r.periods, ["2026-09", "2026-10"]);
+    let row = |k: &str| r.rows.iter().find(|row| row.key == k).unwrap();
+    let proj = row("o/proj");
+    assert_eq!(proj.calls, 1);
+    let periods = |row: &ccost::report::Row| {
+        let p = row.by_period.as_ref().unwrap();
+        p.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(periods(proj), ["2026-10"]);
+    let work = row("(no repo) /work/proj");
+    assert_eq!(periods(work), ["2026-09"]);
+    assert_eq!(r.rows.len(), 2);
+
+    for row in &r.rows {
+        let sum: f64 = row
+            .by_period
+            .as_ref()
+            .unwrap()
+            .values()
+            .map(|c| c.cost)
+            .sum();
+        assert!((sum - row.cost).abs() < 1e-6, "{}", row.key);
+    }
+    let totals = r.period_totals.as_ref().unwrap();
+    let sum: f64 = totals.values().map(|c| c.cost).sum();
+    assert!((sum - r.total_cost).abs() < 1e-6);
+    let calls: u64 = totals.values().map(|c| c.calls).sum();
+    assert_eq!(calls, r.total_calls);
+
+    let text = ccost::report::render(&r);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("o/proj") && l.contains(" - "))
+    );
+}
+
+fn options<'a>(
+    profiles: &'a [PathBuf],
+    group_by: GroupBy,
+    per: Option<Period>,
+    window: Window,
+) -> ccost::Options<'a> {
+    ccost::Options {
+        profiles,
+        window,
+        group_by,
+        per,
+        top: None,
+        pricing: &Pricing::Relative,
+        review_pattern: DEFAULT_REVIEW_PATTERN,
+        list_agents: false,
+    }
+}
+
+#[test]
+fn repo_keys_are_sanitized() {
+    let dir = copy_fixture();
+    let repo = dir.path().join("src/proj");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:o/\u{1b}[31mred\u{202e}.git\n",
+    )
+    .unwrap();
+    let main = main_file(dir.path());
+    let text = std::fs::read_to_string(&main).unwrap().replace(
+        "\"cwd\":\"/work/proj\"",
+        &format!("\"cwd\":\"{}\"", repo.display()),
+    );
+    std::fs::write(&main, text).unwrap();
+
+    let profiles = [dir.path().to_path_buf()];
+    let r = ccost::analyze(&options(&profiles, GroupBy::Repo, None, Window::default())).unwrap();
+    let keys: Vec<&str> = r.rows.iter().map(|r| r.key.as_str()).collect();
+    assert!(keys.contains(&"o/ [31mred"), "{keys:?}");
+    let text = ccost::report::render(&r);
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+}
+
+#[test]
+fn empty_window_with_per_has_period_maps() {
+    let window = Window {
+        since: ts("2030-01-01T00:00:00Z"),
+        until: None,
+    };
+    let profiles = [fixture()];
+    let r = ccost::analyze(&options(
+        &profiles,
+        GroupBy::Bucket,
+        Some(Period::Month),
+        window,
+    ))
+    .unwrap();
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["period_totals"], serde_json::json!({}));
+    for row in json["rows"].as_array().unwrap() {
+        assert_eq!(row["by_period"], serde_json::json!({}));
+    }
+    let text = ccost::report::render(&r);
+    let total = text.lines().find(|l| l.starts_with("total ")).unwrap();
+    assert!(
+        total.ends_with("0.0%") && !total.contains("100.0%"),
+        "{total}"
+    );
+}
+
+#[test]
+fn profiles_merge_and_dedup_across_each_other() {
+    // A second profile holding a copy of the first's main session and a
+    // session of its own.
+    let a = copy_fixture();
+    let b = copy_fixture();
+    let session_dir = b.path().join("projects/-work-proj");
+    let text = std::fs::read_to_string(main_file(b.path())).unwrap();
+    let line = text.lines().find(|l| l.contains("ELBt5o")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+    v["message"]["id"] = "msg_other_profile".into();
+    v["requestId"] = "req_other_profile".into();
+    v["sessionId"] = "other-session".into();
+    std::fs::write(session_dir.join("other-session.jsonl"), format!("{v}\n")).unwrap();
+
+    let one = [a.path().to_path_buf()];
+    let both = [a.path().to_path_buf(), b.path().to_path_buf()];
+    let w = Window::default();
+    let r1 = ccost::analyze(&options(&one, GroupBy::Bucket, None, w)).unwrap();
+    let r2 = ccost::analyze(&options(&both, GroupBy::Bucket, None, w)).unwrap();
+    assert_eq!(r2.total_calls, r1.total_calls + 1);
+    assert_eq!(
+        bucket(&r2, Bucket::Main).calls,
+        bucket(&r1, Bucket::Main).calls + 1
+    );
+    assert_eq!(r2.profiles.len(), 2);
+}
+
+#[test]
+fn profile_given_twice_is_read_once() {
+    // A response with neither message.id nor requestId is not deduplicated,
+    // so reading its file twice would count it twice.
+    let a = copy_fixture();
+    let text = std::fs::read_to_string(main_file(a.path())).unwrap();
+    let line = text.lines().find(|l| l.contains("ELBt5o")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+    v["message"].as_object_mut().unwrap().remove("id");
+    v.as_object_mut().unwrap().remove("requestId");
+    v["isSidechain"] = true.into();
+    append(&agent_file(a.path(), OTHER), format!("{v}\n").as_bytes());
+
+    let w = Window::default();
+    let once = [a.path().to_path_buf()];
+    let twice = [a.path().to_path_buf(), a.path().to_path_buf()];
+    let r1 = ccost::analyze(&options(&once, GroupBy::Bucket, None, w)).unwrap();
+    let r2 = ccost::analyze(&options(&twice, GroupBy::Bucket, None, w)).unwrap();
+    assert_eq!(r1.scan.missing.dedup_key, 1);
+    assert_eq!(r2.total_calls, r1.total_calls);
+    assert_eq!(r2.scan.files_found, r1.scan.files_found);
+}
+
+#[test]
+fn profile_order_does_not_change_ownership() {
+    // Two profiles hold the same response with the same timestamp but a
+    // different cwd; the owner is the file whose path sorts first.
+    let a = copy_fixture();
+    let b = tempfile::tempdir().unwrap();
+    let text = std::fs::read_to_string(main_file(a.path())).unwrap();
+    let line = text.lines().find(|l| l.contains("ELBt5o")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+    v["cwd"] = "/work/elsewhere".into();
+    let project = b.path().join("projects/-work-proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("other-session.jsonl"), format!("{v}\n")).unwrap();
+
+    let w = Window::default();
+    let ab = [a.path().to_path_buf(), b.path().to_path_buf()];
+    let ba = [b.path().to_path_buf(), a.path().to_path_buf()];
+    let keys = |ps: &[PathBuf]| {
+        let r = ccost::analyze(&options(ps, GroupBy::Project, None, w)).unwrap();
+        let mut k: Vec<(String, u64)> = r.rows.iter().map(|r| (r.key.clone(), r.calls)).collect();
+        k.sort();
+        k
+    };
+    assert_eq!(keys(&ab), keys(&ba));
 }

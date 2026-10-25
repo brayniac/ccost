@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use ccost::classify::DEFAULT_REVIEW_PATTERN;
 use ccost::price::Pricing;
-use ccost::report::{self, GroupBy};
+use ccost::report::{self, GroupBy, Period};
 use ccost::scan::Window;
 
 /// Estimate Claude Code spend from local session transcripts, split into the
@@ -15,14 +15,15 @@ use ccost::scan::Window;
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {
-    /// Claude Code config directory to read.
-    #[arg(long, value_name = "DIR", default_value = "~/.claude")]
-    profile: String,
+    /// Claude Code config directory to read. Repeat to merge several.
+    /// Default: `profiles` from the config file, else ~/.claude.
+    #[arg(long, value_name = "DIR")]
+    profile: Vec<String>,
 
     /// Window start: `7d`, `12h`, `2026-10-14` (00:00 UTC), an RFC 3339
-    /// timestamp, or `all`.
-    #[arg(long, value_name = "WHEN", default_value = "7d")]
-    since: String,
+    /// timestamp, or `all`. Default: `7d`, or `all` with --per.
+    #[arg(long, value_name = "WHEN")]
+    since: Option<String>,
 
     /// Window end, exclusive. Same forms as --since; a bare date means
     /// 00:00 UTC on that date. Default: no end.
@@ -32,6 +33,10 @@ struct Cli {
     /// Row grouping.
     #[arg(long, value_enum, default_value_t = GroupBy::Bucket)]
     by: GroupBy,
+
+    /// Split each row's cost into calendar periods (UTC), one column each.
+    #[arg(long, value_enum, value_name = "PERIOD")]
+    per: Option<Period>,
 
     /// Show at most N rows (0 = all). Default 20 for groupings other than
     /// bucket.
@@ -66,6 +71,8 @@ struct Cli {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    /// Profiles read when --profile is not given.
+    profiles: Option<Vec<String>>,
     review_pattern: Option<String>,
     /// Relative paths resolve against the config file's directory.
     prices: Option<String>,
@@ -121,6 +128,11 @@ fn load_config(explicit: Option<&str>) -> Result<Config> {
     Ok(config)
 }
 
+/// `--since` when not given: a week, or everything when splitting by period.
+fn default_since(per: Option<Period>) -> &'static str {
+    if per.is_some() { "all" } else { "7d" }
+}
+
 /// Parse a window bound relative to `now`. `None` means unbounded.
 fn parse_when(s: &str, now: Timestamp) -> Result<Option<Timestamp>> {
     if s == "all" {
@@ -150,7 +162,8 @@ fn main() -> Result<()> {
 
     let now = Timestamp::now();
     let window = Window {
-        since: parse_when(&cli.since, now).context("--since")?,
+        since: parse_when(cli.since.as_deref().unwrap_or(default_since(cli.per)), now)
+            .context("--since")?,
         until: match &cli.until {
             Some(u) => parse_when(u, now).context("--until")?,
             None => None,
@@ -170,7 +183,7 @@ fn main() -> Result<()> {
     };
     let pattern = cli
         .review_pattern
-        .or(config.review_pattern)
+        .or(config.review_pattern.clone())
         .unwrap_or_else(|| DEFAULT_REVIEW_PATTERN.to_string());
     let top = match (cli.top, cli.by) {
         (Some(0), _) => None,
@@ -179,12 +192,12 @@ fn main() -> Result<()> {
         (None, _) => Some(20),
     };
 
-    let profile = expand(&cli.profile);
-    check_profile(&profile)?;
+    let profiles = select_profiles(&cli.profile, &config)?;
     let report = ccost::analyze(&ccost::Options {
-        profile: &profile,
+        profiles: &profiles,
         window,
         group_by: cli.by,
+        per: cli.per,
         top,
         pricing: &pricing,
         review_pattern: &pattern,
@@ -206,6 +219,29 @@ fn check_window(w: &Window) -> Result<()> {
         bail!("--until ({u}) must be after --since ({s})");
     }
     Ok(())
+}
+
+/// The profiles to read: --profile if given, else the config file's
+/// `profiles`, else ~/.claude. Each must be a Claude Code config dir. They
+/// are canonicalized, sorted and deduplicated, so one directory reached
+/// through two spellings or a symlink is read once.
+fn select_profiles(cli: &[String], config: &Config) -> Result<Vec<PathBuf>> {
+    let given: Vec<PathBuf> = match (cli.is_empty(), &config.profiles) {
+        (false, _) => cli.iter().map(|p| expand(p)).collect(),
+        (true, Some(ps)) => ps.iter().map(|p| config.resolve(p)).collect(),
+        (true, None) => vec![expand("~/.claude")],
+    };
+    if given.is_empty() {
+        bail!("the config file's profiles list is empty");
+    }
+    let mut out = Vec::new();
+    for p in given {
+        check_profile(&p)?;
+        out.push(std::fs::canonicalize(&p).with_context(|| format!("resolving {}", p.display()))?);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 fn check_profile(profile: &Path) -> Result<()> {
@@ -237,6 +273,52 @@ mod tests {
         assert!(parse_when("last week", now).is_err());
         assert!(parse_when("-3d", now).is_err());
         assert!(parse_when("200000000000000d", now).is_err());
+    }
+
+    #[test]
+    fn since_defaults_to_all_with_per() {
+        assert_eq!(default_since(None), "7d");
+        assert_eq!(default_since(Some(Period::Month)), "all");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn profile_flags_override_config_and_spellings_collapse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |name: &str| {
+            let p = tmp.path().join(name);
+            std::fs::create_dir_all(p.join("projects")).unwrap();
+            std::fs::canonicalize(p).unwrap()
+        };
+        let (a, b) = (mk("a"), mk("b"));
+        std::os::unix::fs::symlink(&a, tmp.path().join("a-link")).unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let config = Config {
+            profiles: Some(vec!["b".into(), "a/".into()]),
+            dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        // Config profiles resolve against its directory and come out sorted.
+        assert_eq!(
+            select_profiles(&[], &config).unwrap(),
+            [a.clone(), b.clone()]
+        );
+        // --profile wins over the config; a symlink and a trailing slash
+        // name the same directory.
+        let cli = [s(&a), s(&tmp.path().join("a-link")), format!("{}/", s(&a))];
+        assert_eq!(
+            select_profiles(&cli, &config).unwrap(),
+            std::slice::from_ref(&a)
+        );
+
+        let empty = Config {
+            profiles: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(select_profiles(&[], &empty).is_err());
+        assert!(select_profiles(&[s(&tmp.path().join("missing"))], &empty).is_err());
+        assert!(select_profiles(&[s(&a), s(tmp.path())], &empty).is_err());
     }
 
     #[test]

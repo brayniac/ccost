@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
+use jiff::{Timestamp, tz::TimeZone};
 use serde::Serialize;
 
 use crate::classify::{AgentClass, AgentKey, Bucket, ClassifyStats, ParentLink, Reason};
@@ -19,9 +20,63 @@ implemented.";
 pub enum GroupBy {
     Bucket,
     Project,
+    /// The git repository holding the record's cwd, named from its remote.
+    Repo,
     Session,
     Agent,
     Model,
+}
+
+/// Calendar period for `--per`, in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Period {
+    Day,
+    /// ISO 8601 week, Monday to Sunday.
+    Week,
+    Month,
+}
+
+impl Period {
+    /// Label of the period holding `ts`: `2026-10-24`, `2026-W43` or
+    /// `2026-10`. Labels sort in time order.
+    pub fn label(self, ts: Timestamp) -> String {
+        let d = ts.to_zoned(TimeZone::UTC).date();
+        match self {
+            Period::Day => d.to_string(),
+            Period::Week => {
+                let w = d.iso_week_date();
+                format!("{:04}-W{:02}", w.year(), w.week())
+            }
+            Period::Month => format!("{:04}-{:02}", d.year(), d.month()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Period::Day => "day",
+            Period::Week => "week",
+            Period::Month => "month",
+        }
+    }
+}
+
+/// Cost of one row in one period.
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct PeriodCost {
+    pub cost: f64,
+    pub calls: u64,
+    pub unpriced_calls: u64,
+}
+
+impl PeriodCost {
+    fn from_row(r: &Row) -> Self {
+        Self {
+            cost: r.cost,
+            calls: r.calls,
+            unpriced_calls: r.unpriced_calls,
+        }
+    }
 }
 
 /// Tokens and API calls for one model.
@@ -76,6 +131,10 @@ pub struct Row {
     pub unpriced_calls: u64,
     /// Tokens by class, priced or not.
     pub tokens: Tokens,
+    /// Keyed by period label. Present on `rows` with `--per`, holding only
+    /// periods in which the row has calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_period: Option<BTreeMap<String, PeriodCost>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,9 +163,17 @@ pub struct WindowOut {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
-    pub profile: String,
+    pub profiles: Vec<String>,
     pub window: WindowOut,
     pub group_by: GroupBy,
+    pub per: Option<Period>,
+    /// Labels of the periods with records, in time order; empty without
+    /// `--per`.
+    pub periods: Vec<String>,
+    /// All records per period, including rows cut by `--top`. Present with
+    /// `--per`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period_totals: Option<BTreeMap<String, PeriodCost>>,
     /// `input-equivalents` or `usd`.
     pub unit: &'static str,
     pub total_cost: f64,
@@ -125,9 +192,10 @@ pub struct Report {
 }
 
 pub struct Inputs<'a> {
-    pub profile: String,
+    pub profiles: Vec<String>,
     pub window: Window,
     pub group_by: GroupBy,
+    pub per: Option<Period>,
     pub top: Option<usize>,
     pub list_agents: bool,
     pub pricing: &'a Pricing,
@@ -135,12 +203,15 @@ pub struct Inputs<'a> {
     pub records: &'a [Record],
     /// Bucket of each agent file, keyed as in [`AgentKey`].
     pub agents: &'a HashMap<AgentKey, AgentClass>,
+    /// `--by repo` key of each record `cwd`; see [`crate::repo::key`].
+    pub repos: &'a HashMap<String, String>,
     pub scan: ScanStats,
     pub classify: ClassifyStats,
 }
 
 const UNKNOWN_MODEL: &str = "unknown";
 const MAIN_SESSION_KEY: &str = "(main session)";
+const NO_CWD_KEY: &str = "(no cwd)";
 
 pub fn agent_key(f: &TranscriptFile) -> Option<AgentKey> {
     let id = f.agent.as_ref()?;
@@ -159,6 +230,8 @@ pub fn build(i: Inputs<'_>) -> Report {
     let mut buckets: HashMap<String, Acc> = HashMap::new();
     let mut models: HashMap<String, Acc> = HashMap::new();
     let mut per_agent: HashMap<AgentKey, Acc> = HashMap::new();
+    let mut per_period: HashMap<String, BTreeMap<String, Acc>> = HashMap::new();
+    let mut period_totals: BTreeMap<String, Acc> = BTreeMap::new();
     for r in i.records {
         let f = &i.files[r.file];
         let bucket = bucket_of(f);
@@ -168,6 +241,10 @@ pub fn build(i: Inputs<'_>) -> Report {
         let key = match i.group_by {
             GroupBy::Bucket => bucket.name().to_string(),
             GroupBy::Project => sanitize(r.cwd.as_deref().unwrap_or(&f.project_dir)),
+            GroupBy::Repo => match r.cwd.as_deref() {
+                Some(c) => sanitize(i.repos.get(c).map_or(c, String::as_str)),
+                None => NO_CWD_KEY.to_string(),
+            },
             GroupBy::Session => sanitize(r.session_id.as_deref().unwrap_or(&f.session)),
             GroupBy::Model => sanitize(model),
             GroupBy::Agent => match agent_key(f) {
@@ -181,6 +258,21 @@ pub fn build(i: Inputs<'_>) -> Report {
                 },
             },
         };
+        // `scan` drops records without a timestamp, so every record lands in
+        // a period.
+        if let (Some(per), Some(ts)) = (i.per, r.ts) {
+            let label = per.label(ts);
+            per_period
+                .entry(key.clone())
+                .or_default()
+                .entry(label.clone())
+                .or_default()
+                .add(bucket, model, &r.tokens);
+            period_totals
+                .entry(label)
+                .or_default()
+                .add(bucket, model, &r.tokens);
+        }
         groups.entry(key).or_default().add(bucket, model, &r.tokens);
         buckets
             .entry(bucket.name().to_string())
@@ -223,6 +315,23 @@ pub fn build(i: Inputs<'_>) -> Report {
     {
         r.share = share(r.cost, total_cost);
     }
+
+    let period_costs = |accs: &BTreeMap<String, Acc>| -> BTreeMap<String, PeriodCost> {
+        accs.iter()
+            .map(|(p, acc)| {
+                (
+                    p.clone(),
+                    PeriodCost::from_row(&row(i.pricing, p.clone(), acc)),
+                )
+            })
+            .collect()
+    };
+    if i.per.is_some() {
+        for r in &mut group_rows {
+            r.by_period = Some(per_period.get(&r.key).map(period_costs).unwrap_or_default());
+        }
+    }
+    let period_totals = i.per.map(|_| period_costs(&period_totals));
 
     let mut rows_omitted = 0;
     let mut rows_omitted_share = 0.0;
@@ -275,12 +384,18 @@ pub fn build(i: Inputs<'_>) -> Report {
 
     let warnings = warnings(i.pricing, &model_rows, &i.scan, &i.classify);
     Report {
-        profile: i.profile,
+        profiles: i.profiles,
         window: WindowOut {
             since: i.window.since.map(|t| t.to_string()),
             until: i.window.until.map(|t| t.to_string()),
         },
         group_by: i.group_by,
+        per: i.per,
+        periods: period_totals
+            .iter()
+            .flat_map(|t| t.keys().cloned())
+            .collect(),
+        period_totals,
         unit: i.pricing.unit(),
         total_cost,
         total_calls,
@@ -311,6 +426,7 @@ fn empty_row(key: &str) -> Row {
         calls: 0,
         unpriced_calls: 0,
         tokens: Tokens::default(),
+        by_period: None,
     }
 }
 
@@ -510,10 +626,26 @@ pub fn render(r: &Report) -> String {
     let first = match r.group_by {
         GroupBy::Bucket => "BUCKET",
         GroupBy::Project => "PROJECT",
+        GroupBy::Repo => "REPO",
         GroupBy::Session => "SESSION",
         GroupBy::Agent => "AGENT",
         GroupBy::Model => "MODEL",
     };
+    if r.per.is_some() {
+        render_periods(&mut out, r, first);
+    } else {
+        render_rows(&mut out, r, first, cost_col);
+    }
+
+    if let Some(agents) = &r.agents {
+        render_agents(&mut out, agents, r.unit);
+    }
+
+    render_footer(&mut out, r);
+    out
+}
+
+fn render_rows(out: &mut String, r: &Report, first: &str, cost_col: &str) {
     let by_bucket = r.group_by != GroupBy::Bucket;
     let mut header: Vec<String> = [first, "SHARE", cost_col, "CALLS"]
         .map(String::from)
@@ -555,18 +687,11 @@ pub fn render(r: &Report) -> String {
         }
         t.rows.push(cells);
     }
-    t.render(&mut out);
+    t.render(out);
     if partly_unpriced {
         let _ = writeln!(out, "* excludes calls to unpriced models");
     }
-    if r.rows_omitted > 0 {
-        let _ = writeln!(
-            out,
-            "({} more rows, {:.1}% of cost; raise --top to show them)",
-            r.rows_omitted,
-            100.0 * r.rows_omitted_share
-        );
-    }
+    render_omitted(out, r);
     let _ = writeln!(
         out,
         "\n{}token-class columns are percentages of the row's cost.",
@@ -576,15 +701,84 @@ pub fn render(r: &Report) -> String {
             "The "
         }
     );
+}
 
-    if let Some(agents) = &r.agents {
-        render_agents(&mut out, agents, r.unit);
+fn render_omitted(out: &mut String, r: &Report) {
+    if r.rows_omitted > 0 {
+        let _ = writeln!(
+            out,
+            "({} more rows, {:.1}% of cost; raise --top to show them)",
+            r.rows_omitted,
+            100.0 * r.rows_omitted_share
+        );
     }
+}
 
+/// One row per group, one column per period, then the row total and share.
+fn render_periods(out: &mut String, r: &Report, first: &str) {
+    let mut header = vec![first.to_string()];
+    header.extend(r.periods.iter().cloned());
+    header.extend(["TOTAL", "SHARE"].map(String::from));
+    let mut right = vec![true; header.len()];
+    right[0] = false;
+    let mut t = Table {
+        rows: vec![header],
+        right,
+    };
+    let mut partly_unpriced = false;
+    let mut cell = |c: Option<&PeriodCost>| match c {
+        Some(c) if c.calls > 0 => {
+            let s = cost_cell(r.unit, c.cost, c.calls, c.unpriced_calls);
+            partly_unpriced |= s.ends_with('*');
+            s
+        }
+        _ => "-".to_string(),
+    };
+    for row in &r.rows {
+        let mut cells = vec![row.key.clone()];
+        let by_period = row.by_period.as_ref();
+        cells.extend(
+            r.periods
+                .iter()
+                .map(|p| cell(by_period.and_then(|b| b.get(p)))),
+        );
+        cells.push(cell(Some(&PeriodCost::from_row(row))));
+        cells.push(format!("{:.1}%", 100.0 * row.share));
+        t.rows.push(cells);
+    }
+    let mut cells = vec!["total".to_string()];
+    let totals = r.period_totals.as_ref();
+    cells.extend(
+        r.periods
+            .iter()
+            .map(|p| cell(totals.and_then(|t| t.get(p)))),
+    );
+    let all: u64 = r.buckets.iter().map(|b| b.unpriced_calls).sum();
+    cells.push(cell(Some(&PeriodCost {
+        cost: r.total_cost,
+        calls: r.total_calls,
+        unpriced_calls: all,
+    })));
+    cells.push(fmt_pct(r.total_cost, r.total_cost));
+    t.rows.push(cells);
+    t.render(out);
+    if partly_unpriced {
+        let _ = writeln!(out, "* excludes calls to unpriced models");
+    }
+    render_omitted(out, r);
+    let _ = writeln!(
+        out,
+        "\nCells are {} per {} (UTC), assigned by each response's earliest line.",
+        r.unit,
+        r.per.map_or("period", Period::name)
+    );
+}
+
+fn render_footer(out: &mut String, r: &Report) {
     let s = &r.scan;
     let c = &r.classify;
     let mut f = String::new();
-    let _ = writeln!(f, "profile   {}", r.profile);
+    let _ = writeln!(f, "profiles  {}", r.profiles.join(", "));
     let _ = writeln!(
         f,
         "window    {} .. {} (record timestamps, UTC, end exclusive)",
@@ -664,7 +858,6 @@ pub fn render(r: &Report) -> String {
         let _ = writeln!(out, "warning: {w}");
     }
     let _ = writeln!(out, "caveat: {}", r.caveat);
-    out
 }
 
 fn render_agents(out: &mut String, agents: &[AgentRow], unit: &str) {
@@ -729,6 +922,24 @@ fn render_agents(out: &mut String, agents: &[AgentRow], unit: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn period_labels_use_utc_and_iso_week_years() {
+        let label = |p: Period, s: &str| p.label(s.parse().unwrap());
+        for (ts, week) in [
+            ("2026-12-31T12:00:00Z", "2026-W53"),
+            ("2027-01-01T12:00:00Z", "2026-W53"),
+            ("2027-01-03T23:59:59Z", "2026-W53"),
+            ("2027-01-04T00:00:00Z", "2027-W01"),
+            ("2025-12-29T00:00:00Z", "2026-W01"),
+        ] {
+            assert_eq!(label(Period::Week, ts), week, "{ts}");
+        }
+        // 23:30 at UTC-5 is 04:30 UTC the next day, in the next month.
+        let ts = "2026-10-31T23:30:00-05:00";
+        assert_eq!(label(Period::Day, ts), "2026-11-01");
+        assert_eq!(label(Period::Month, ts), "2026-11");
+    }
 
     #[test]
     fn group_digits_inserts_thousands_separators() {

@@ -18,18 +18,20 @@ message content.
 ## Usage
 
 ```
-ccost [--profile DIR] [--since WHEN] [--until WHEN]
-      [--by bucket|project|session|agent|model] [--top N]
+ccost [--profile DIR]... [--since WHEN] [--until WHEN]
+      [--by bucket|project|repo|session|agent|model] [--per day|week|month]
+      [--top N]
       [--prices FILE] [--review-pattern REGEX] [--config FILE]
       [--json] [--list-agents]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--profile DIR` | `~/.claude` | Claude Code config dir, e.g. `~/.claude-work`. |
-| `--since WHEN` | `7d` | Window start: `7d`, `12h`, `2026-10-14` (00:00 UTC), an RFC 3339 timestamp, or `all`. Counts must be non-negative. |
+| `--profile DIR` | `profiles` from the config file, else `~/.claude` | Claude Code config dir, e.g. `~/.claude-work`. Repeat to read several as one; see [Several profiles](#several-profiles). |
+| `--since WHEN` | `7d`, or `all` with `--per` | Window start: `7d`, `12h`, `2026-10-14` (00:00 UTC), an RFC 3339 timestamp, or `all`. Counts must be non-negative. |
 | `--until WHEN` | none | Window end, exclusive, and later than `--since`. A bare date means 00:00 UTC on that date, so `--until 2026-10-21` excludes the 21st. |
-| `--by` | `bucket` | Row grouping. `project` uses the record's `cwd`; `agent` groups by agent description, with main-session records under `(main session)`. |
+| `--by` | `bucket` | Row grouping. `project` uses the record's `cwd`; `repo` uses the git repository holding it (see [Repositories](#repositories)); `agent` groups by agent description, with main-session records under `(main session)`. |
+| `--per PERIOD` | none | Split each row's cost into calendar periods in UTC: `day`, `week` (ISO 8601, Monday to Sunday) or `month`. See [Periods](#periods). |
 | `--top N` | 20 | Rows shown for groupings other than `bucket`; `0` shows all. |
 | `--prices FILE` | none | Per-model $/MTok table; see [Pricing](#pricing). |
 | `--review-pattern REGEX` | see below | Pattern for review-agent descriptions. |
@@ -45,13 +47,36 @@ unparseable lines, fields missing from in-window records, agent
 classification counts, warnings, and the classifier caveat. `--json` emits
 the same data, plus raw token counts per class.
 
-The config file accepts two keys; command-line flags override them. A
-relative `prices` path resolves against the config file's directory.
+```
+$ ccost --by repo --per month --prices prices/anthropic-api.toml
+REPO                                        2026-09    2026-10       TOTAL   SHARE
+iopsystems/rezolus                        $1,015.59  $4,111.18   $5,126.76   46.1%
+iopsystems/experiments                    $1,469.40    $966.61   $2,436.01   21.9%
+...
+total                                     $3,699.57  $7,421.98  $11,121.55  100.0%
+```
+
+The config file accepts three keys; command-line flags override them.
+Relative `profiles` and `prices` paths resolve against the config file's
+directory.
 
 ```toml
+profiles = ["~/.claude", "~/.claude-work"]
 review_pattern = "(?i)review|audit"
 prices = "~/.config/ccost/prices.toml"
 ```
+
+### Several profiles
+
+Several profiles are read as one: their transcripts are pooled before
+deduplication, so a response present in two profiles counts once, and rows
+do not distinguish profiles. Every profile must contain `projects/`; one
+that does not is an error. A directory named twice, by another spelling or
+through a symlink, is read once. When two profiles hold the same response,
+its owner is chosen by the rule in
+[How records are counted](#how-records-are-counted), as within one profile,
+so it does not depend on the order the profiles were given in. The footer
+lists the profiles read, as canonical paths.
 
 ## Data layout
 
@@ -122,6 +147,58 @@ Lines that fail to parse, such as the last line of a session still being
 written, are counted and skipped. This includes lines cut inside a
 multi-byte character.
 
+## Repositories
+
+`--by repo` maps each record's `cwd` to a repository by walking up from it
+to the nearest directory holding a `.git` entry. The directory need not
+still exist, so a removed worktree under the repository resolves to it. A
+`.git` file (a linked worktree or submodule) is followed to its git
+directory, and a linked worktree's `commondir` to the repository it belongs
+to, so worktrees and the main checkout share a row.
+
+The row is named from the repository config's remotes: `upstream` if
+present, else `origin`, else the remote whose name sorts first. A fork
+cloned with the original as `upstream` is therefore reported under the
+original. Clones whose preferred remote names the same repository share a
+row; a fork clone with only `origin` gets the fork's row. Names are compared
+as printed, so `O/R` and `o/r` are separate rows. The URL is shown
+as `owner/repo` for GitHub and as `host/path` for other hosts, without
+credentials, port or `.git` suffix.
+
+| Case | Row |
+|---|---|
+| Remote found | `owner/repo` or `host/path` |
+| Repository without a remote | `(local) <main checkout path>`, or the repository directory if it is bare |
+| No `.git` above `cwd`, or `cwd` not absolute | `(no repo) <cwd>` |
+| Record without `cwd` | `(no cwd)` |
+
+An unreadable or malformed `.git` file is skipped, and the walk continues
+upward. `ccost` reads `.git` and the config as files of at most 1 MiB and
+runs no `git` process, since `cwd` comes from the transcript. It does not
+follow config `include` directives, `insteadOf` rewrites, or the legacy
+`[remote.<name>]` header. Everything in a remote URL up to the last `@` is
+dropped, as are the port, query and fragment, so credentials are not
+printed.
+
+Keys are truncated to 80 characters before grouping, like every printed
+string, so `(no repo)` and `(local)` paths that share their first 80
+characters share a row.
+
+## Periods
+
+`--per` adds a column per calendar period, labelled `2026-10-24`, `2026-W43`
+or `2026-10`, followed by the row total and share, and a `total` row over all
+records including rows cut by `--top`. A response falls in the period of its
+earliest line, in UTC. `-` marks a period in which the row has no calls. The
+first and last columns cover only the part of their period inside the
+window. With `--per`, `--json` gives each row a `by_period` map and the
+report a `period_totals` map, keyed by label and holding only periods with
+calls.
+
+Claude Code deletes transcripts older than `cleanupPeriodDays` in its
+`settings.json` (30 days when unset), so a monthly report covers only what is
+still on disk. Raise that setting to keep a longer history.
+
 ## Classification
 
 Each response belongs to exactly one bucket:
@@ -176,7 +253,9 @@ input price:
 
 Cost is reported in input-token-equivalents, and shares need no price table.
 The shares equal dollar shares when every model in the window has these
-price ratios and the same input price. When more than one model appears,
+price ratios and the same input price. Current models do not all have them:
+cache reads cost 0.05x input on Claude Opus 5.5 and Sonnet 5.5, and 0.025x
+on Claude Fable 5.1. When more than one model appears,
 `ccost` warns that the shares assume equal per-token prices across models.
 
 **Dollars (`--prices FILE`).** A TOML table of $/MTok for each model, keyed by
@@ -190,6 +269,14 @@ cache_read = 0.0
 cache_write_5m = 0.0
 cache_write_1h = 0.0
 ```
+
+`prices/anthropic-api.toml` holds Claude API list prices copied from the
+pricing page on the date in its header. Of its keys, `claude-opus-5-5`,
+`claude-opus-5`, `claude-fable-5-1`, `claude-sonnet-5-5` and
+`claude-haiku-4-5-20251001` were seen in transcripts; the others are API
+model ids assumed to match `message.model`.
+Check it against the page before relying on a total. It omits Claude Haiku
+5.5, whose rates depend on prompt length.
 
 All five rates are required. A model absent from the table is reported as
 unpriced. Its calls and tokens still appear, but it is excluded from dollar
@@ -206,7 +293,8 @@ including for a dated variant of a listed model.
   other than `standard` are counted and warned about but priced at standard
   rates. Claude Code's `cost-state` lines distinguish 1M-context model
   variants (`claude-opus-5[1m]`), but `message.model` does not, so
-  long-context pricing is not applied.
+  long-context pricing cannot be applied. The pricing page lists no
+  long-context rate for any model in `prices/anthropic-api.toml`.
 - API usage outside Claude Code.
 
 ## License
